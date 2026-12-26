@@ -35,15 +35,34 @@ class ProbeService : Service() {
     private var workerThread: HandlerThread? = null
     private var handler: Handler? = null
     // Binder threads land here; forward serially onto the worker thread.
+    // MSG_EXIT is handled HERE (not queued behind a possibly hung load/item
+    // on the worker thread) so a stuck probe can always be killed.
     private val messenger = Messenger(Handler { msg ->
         when (msg.what) {
-            ProbeWire.MSG_LOAD, ProbeWire.MSG_ITEM, ProbeWire.MSG_EXIT -> {
+            ProbeWire.MSG_EXIT -> Process.killProcess(Process.myPid())
+            ProbeWire.MSG_LOAD, ProbeWire.MSG_ITEM -> {
+                ensureWorker()
                 handler?.sendMessage(Message.obtain(msg))
             }
             else -> { /* unexpected inbound what; ignore */ }
         }
         true
     })
+
+    private fun ensureWorker() {
+        if (handler != null) return
+        workerThread = HandlerThread("probe-worker").apply { start() }
+        handler = Handler(workerThread!!.looper) { msg ->
+            try {
+                doHandle(msg)
+            } catch (t: Throwable) {
+                try {
+                    replyError(msg.replyTo, "dispatch", t)
+                } catch (e: Exception) { }
+            }
+            true
+        }
+    }
 
     private var backend: TtsBackend? = null
     private val sampler = AndroidMemSampler()
@@ -65,17 +84,7 @@ class ProbeService : Service() {
         } else {
             startForeground(1, notif)
         }
-        workerThread = HandlerThread("probe-worker").apply { start() }
-        handler = Handler(workerThread!!.looper) { msg ->
-            try {
-                doHandle(msg)
-            } catch (t: Throwable) {
-                try {
-                    replyError(msg.replyTo, "dispatch", t)
-                } catch (e: Exception) { }
-            }
-            true
-        }
+        ensureWorker()
     }
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
@@ -112,14 +121,21 @@ class ProbeService : Service() {
                 samplerStarted = true
             }
             backend?.close()
+            backend = null
             val adapter: TtsBackend = when (type) {
-                Qwen3Adapter().type -> Qwen3Adapter()
+                Qwen3Adapter.TYPE -> Qwen3Adapter()
                 else -> throw IllegalArgumentException("unsupported pack type: $type")
             }
-            backend = adapter
-            val result = adapter.load(packDir, precisionDir, threads) { line ->
-                sendLog(replyTo, line)
+            val result = try {
+                adapter.load(packDir, precisionDir, threads) { line ->
+                    sendLog(replyTo, line)
+                }
+            } catch (t: Throwable) {
+                try { adapter.close() } catch (e: Exception) { }
+                throw t
             }
+            // Publish only after a fully successful load.
+            backend = adapter
             val caps = adapter.capabilities(packDir)
             val out = Bundle().apply {
                 putLong(ProbeWire.K.LOAD_MS, result.loadMs)
@@ -144,18 +160,19 @@ class ProbeService : Service() {
             return
         }
         try {
+            val d = GenerationParams() // single source of defaults
             val params = GenerationParams(
-                maxNewTokens = b.getInt(ProbeWire.K.P_MAX_NEW, 2048),
-                doSample = b.getBoolean(ProbeWire.K.P_DO_SAMPLE, true),
-                topK = b.getInt(ProbeWire.K.P_TOP_K, 50),
-                topP = b.getDouble(ProbeWire.K.P_TOP_P, 1.0),
-                temperature = b.getDouble(ProbeWire.K.P_TEMP, 0.9),
-                repetitionPenalty = b.getDouble(ProbeWire.K.P_REP_PEN, 1.05),
-                subDoSample = b.getBoolean(ProbeWire.K.P_SUB_DO_SAMPLE, true),
-                subTopK = b.getInt(ProbeWire.K.P_SUB_TOP_K, 50),
-                subTopP = b.getDouble(ProbeWire.K.P_SUB_TOP_P, 1.0),
-                subTemperature = b.getDouble(ProbeWire.K.P_SUB_TEMP, 0.9),
-                seed = b.getLong(ProbeWire.K.P_SEED, 0L),
+                maxNewTokens = b.getInt(ProbeWire.K.P_MAX_NEW, d.maxNewTokens),
+                doSample = b.getBoolean(ProbeWire.K.P_DO_SAMPLE, d.doSample),
+                topK = b.getInt(ProbeWire.K.P_TOP_K, d.topK),
+                topP = b.getDouble(ProbeWire.K.P_TOP_P, d.topP),
+                temperature = b.getDouble(ProbeWire.K.P_TEMP, d.temperature),
+                repetitionPenalty = b.getDouble(ProbeWire.K.P_REP_PEN, d.repetitionPenalty),
+                subDoSample = b.getBoolean(ProbeWire.K.P_SUB_DO_SAMPLE, d.subDoSample),
+                subTopK = b.getInt(ProbeWire.K.P_SUB_TOP_K, d.subTopK),
+                subTopP = b.getDouble(ProbeWire.K.P_SUB_TOP_P, d.subTopP),
+                subTemperature = b.getDouble(ProbeWire.K.P_SUB_TEMP, d.subTemperature),
+                seed = b.getLong(ProbeWire.K.P_SEED, d.seed),
             )
             val request = SynthRequest(
                 text = b.getString(ProbeWire.K.TEXT) ?: "",
@@ -163,7 +180,7 @@ class ProbeService : Service() {
                 speaker = b.getString(ProbeWire.K.SPEAKER),
                 params = params,
             )
-            val cpuStart = System.currentTimeMillis()
+            val wallStartMs = System.currentTimeMillis()
             val elapsedCpuStart = try { Process.getElapsedCpuTime() } catch (e: Exception) { -1L }
             val pssBefore = AndroidMemSampler.pssMb(this)
             val thermalBefore = thermalStatus()
@@ -183,7 +200,7 @@ class ProbeService : Service() {
 
             val wavPath = b.getString(ProbeWire.K.WAV_PATH)!!
             WavIo.writePcm16(File(wavPath), result.samples, result.sampleRate)
-            val wallMs = System.currentTimeMillis() - cpuStart
+            val wallMs = System.currentTimeMillis() - wallStartMs
             val elapsedCpuEnd = try { Process.getElapsedCpuTime() } catch (e: Exception) { -1L }
             val cpuPercent = if (elapsedCpuStart >= 0 && elapsedCpuEnd >= elapsedCpuStart && wallMs > 0) {
                 (elapsedCpuEnd - elapsedCpuStart).toDouble() / wallMs * 100.0

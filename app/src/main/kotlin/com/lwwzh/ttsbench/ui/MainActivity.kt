@@ -30,6 +30,8 @@ import com.lwwzh.ttsbench.bench.PackStore
 import com.lwwzh.ttsbench.bench.PlanItem
 import com.lwwzh.ttsbench.bench.ReportWriter
 import com.lwwzh.ttsbench.bench.RunRecord
+import com.lwwzh.ttsbench.bench.RunStatus
+import com.lwwzh.ttsbench.bench.TextLength
 import com.lwwzh.ttsbench.bench.Storage
 import com.lwwzh.ttsbench.bench.SuiteKind
 import com.lwwzh.ttsbench.bench.SuitePlanner
@@ -67,9 +69,11 @@ class MainActivity : ComponentActivity() {
     private var lastZip: File? = null
     private var lastWav: File? = null
     private val doneRecords = ArrayList<RunRecord>()
+    private val destructiveButtons = ArrayList<Button>()
 
-    private val packsRoot: File get() = File(getExternalFilesDir(null), "packs")
-    private val resultsRoot: File get() = File(getExternalFilesDir(null), "results")
+    private fun filesRoot(): File = getExternalFilesDir(null) ?: filesDir
+    private val packsRoot: File get() = File(filesRoot(), "packs")
+    private val resultsRoot: File get() = File(filesRoot(), "results")
 
     private val importLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
@@ -100,6 +104,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         try { runner?.stopped = true } catch (e: Exception) { }
+        try { client?.release() } catch (e: Exception) { }
         try { mediaPlayer?.release() } catch (e: Exception) { }
         super.onDestroy()
     }
@@ -135,16 +140,17 @@ class MainActivity : ComponentActivity() {
         root.addView(tv("Model packs (adb push 到 files/packs/，或 SAF 导入)", 13f, true))
         packStatusTv = tv("…")
         root.addView(packStatusTv)
-        root.addView(row(
-            btn("刷新 packs") { refreshPacks() },
-            btn("SAF 导入 pack") { importLauncher.launch(null) },
-        ))
+        val refreshBtn = btn("刷新 packs") { refreshPacks() }
+        val importBtn = btn("SAF 导入 pack") { importLauncher.launch(null) }
+        destructiveButtons += refreshBtn
+        destructiveButtons += importBtn
+        root.addView(row(refreshBtn, importBtn))
 
         root.addView(tv("Suite", 13f, true))
         suiteSpinner = spinner(listOf("QUICK", "FULL"))
         suiteSpinner.onItemSelectedListener = simpleSelected { updatePlanInfo() }
         packSpinner = spinner(emptyList())
-        root.addView(row(suiteSpinner, packSpinner))
+        root.addView(suiteSpinner)
         planInfoTv = tv()
         root.addView(planInfoTv)
         runSuiteBtn = btn("运行 Suite") { startSuite() }
@@ -164,6 +170,7 @@ class MainActivity : ComponentActivity() {
             minLines = 2
         }
         root.addView(freeTextEt)
+        root.addView(row(tv("pack（单次/删除用）", 12f), packSpinner))
         speakerSpinner = spinner(
             listOf("Vivian", "Serena", "Uncle_Fu", "Ryan", "Aiden", "Eric", "Dylan", "Ono_Anna", "Sohee")
         )
@@ -181,10 +188,13 @@ class MainActivity : ComponentActivity() {
         ))
         storageTv = tv()
         root.addView(storageTv)
-        root.addView(row(
-            btn("清理全部结果") { confirmCleanupResults() },
-            btn("删除选中 pack") { confirmDeleteSelectedPack() },
-        ))
+        val cleanupAllBtn = btn("清理全部结果") { confirmCleanupResults() }
+        val deletePackBtn = btn("删除选中 pack") { confirmDeleteSelectedPack() }
+        val deleteLastBtn = btn("删除上次套件") { confirmDeleteLastSuite() }
+        destructiveButtons += cleanupAllBtn
+        destructiveButtons += deletePackBtn
+        destructiveButtons += deleteLastBtn
+        root.addView(row(cleanupAllBtn, deletePackBtn, deleteLastBtn))
 
         root.addView(tv("实时日志", 13f, true))
         logTv = tv("", 11f).apply {
@@ -211,8 +221,6 @@ class MainActivity : ComponentActivity() {
         override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
     }
 
-    private fun filesRoot(): File = getExternalFilesDir(null) ?: filesDir
-
     private fun refreshPacks() {
         packsRoot.mkdirs()
         packs = PackStore.scan(packsRoot)
@@ -222,7 +230,11 @@ class MainActivity : ComponentActivity() {
             packs.joinToString("\n") { p ->
                 val m = p.manifest
                 "• ${p.name} [${p.precisionDir}] ${Storage.humanBytes(p.totalBytes)}" +
-                    (if (m == null) "  ⚠ manifest 缺失/不可读" else "  ${m.type}")
+                    when {
+                        p.manifestError != null -> "  ⚠ manifest 解析失败: ${p.manifestError}"
+                        m == null -> "  ⚠ manifest 缺失"
+                        else -> "  ${m.type}"
+                    }
             }
         }
         val names = packs.map { it.name }
@@ -258,7 +270,8 @@ class MainActivity : ComponentActivity() {
                 val suffix = if (kind == SuiteKind.FULL) {
                     " × ${packs.size} 包 × 4 线程档"
                 } else {
-                    "，INT4 包，4 线程"
+                    val prec = packs.firstOrNull { it.name == plan.firstOrNull()?.packName }?.precisionDir ?: "?"
+                    "，$prec 包，4 线程"
                 }
                 "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本 × ${SuitePlanner.REPEATS} 重复$suffix）"
             }
@@ -314,7 +327,7 @@ class MainActivity : ComponentActivity() {
             plan = plan,
             packsByName = packs.associateBy { it.name },
             outDir = outDir,
-            suiteKind = kind.name,
+            suiteKind = kind,
             notes = listOf(
                 "headline = threads=4 生产形态配置的中位数；扫描矩阵为附录",
                 "ORT session: ALL_OPT + intra=调参扫描, inter 不设（镜像 MicMask 生产 TTS）",
@@ -356,10 +369,11 @@ class MainActivity : ComponentActivity() {
             id = "free",
             language = langSpinner.selectedItem as? String ?: "Auto",
             speaker = speakerSpinner.selectedItem as? String ?: "Vivian",
-            length = "short",
+            length = if (text.length > 60) TextLength.LONG else TextLength.SHORT,
             text = text,
         )
-        val wav = File(filesRoot(), "single_${System.currentTimeMillis()}.wav")
+        resultsRoot.mkdirs()
+        val wav = File(resultsRoot, "single_${System.currentTimeMillis()}.wav")
         doneRecords.clear()
         beginRun()
         val r = SuiteRunner(this, client!!) { line -> runOnUiThread { appendLog(line) } }
@@ -370,13 +384,13 @@ class MainActivity : ComponentActivity() {
             packsByName = mapOf(pack.name to pack),
             outDir = null,
             singleWav = wav,
-            suiteKind = "SINGLE",
+            suiteKind = SuiteKind.SINGLE,
             onItem = { rec -> runOnUiThread { showRecord(rec) } },
             onDone = { runs, _ ->
                 runOnUiThread {
                     endRun()
                     val rec = runs.firstOrNull()
-                    if (rec != null && rec.status == "OK" || rec?.status == "SILENT") {
+                    if (rec != null && (rec.status == RunStatus.OK || rec.status == RunStatus.SILENT)) {
                         lastWav = wav
                         playFile(wav)
                     } else if (rec != null) {
@@ -393,6 +407,8 @@ class MainActivity : ComponentActivity() {
         runSuiteBtn.isEnabled = false
         runSingleBtn.isEnabled = false
         stopBtn.isEnabled = true
+        destructiveButtons.forEach { it.isEnabled = false }
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun endRun() {
@@ -400,6 +416,8 @@ class MainActivity : ComponentActivity() {
         runSuiteBtn.isEnabled = true
         runSingleBtn.isEnabled = true
         stopBtn.isEnabled = false
+        destructiveButtons.forEach { it.isEnabled = true }
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun showRecord(rec: RunRecord) {
@@ -470,6 +488,28 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("ttsbench summary", text))
         logLine("summary.md 已复制到剪贴板")
+    }
+
+    private fun confirmDeleteLastSuite() {
+        val zip = lastZip
+        if (zip == null || !zip.isFile) {
+            logLine("没有上次套件可删（先跑 suite）")
+            return
+        }
+        val dir = File(zip.path.removeSuffix(".zip"))
+        AlertDialog.Builder(this)
+            .setTitle("删除上次套件结果")
+            .setMessage("删除 ${dir.name} 目录与 ${zip.name}？")
+            .setPositiveButton("删除") { _, _ ->
+                val okDir = dir.deleteRecursively()
+                val okZip = zip.delete()
+                logLine("删除上次套件: dir=$okDir zip=$okZip")
+                lastZip = null
+                lastWav = null
+                refreshStorage()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun confirmCleanupResults() {

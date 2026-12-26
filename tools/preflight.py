@@ -80,7 +80,8 @@ def main() -> int:
     }
     (out_dir / "golden.json").write_text(json.dumps(golden, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {out_dir / 'golden.json'}")
-    return 0 if any(r["status"] == "OK" for r in records) else 1
+    # Gate: ALL corpus items must generate (a partial pass hides broken texts).
+    return 0 if records and all(r["status"] == "OK" for r in records) else 1
 
 
 if __name__ == "__main__":

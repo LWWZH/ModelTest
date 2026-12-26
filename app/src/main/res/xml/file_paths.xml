@@ -2,5 +2,4 @@
 <paths>
     <external-files-path name="results" path="results/" />
     <external-files-path name="packs" path="packs/" />
-    <external-files-path name="files" path="." />
 </paths>

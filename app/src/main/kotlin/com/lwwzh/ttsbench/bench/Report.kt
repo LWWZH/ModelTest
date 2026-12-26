@@ -60,6 +60,9 @@ data class RunTimings(
         .put("firstChunkMs", firstChunkMs)
 }
 
+/** Per-item outcome states (perftest semantics). */
+enum class RunStatus { OK, FAIL, CRASH, TIMEOUT, SILENT }
+
 /** One measured run (warmups are excluded from report runs). */
 data class RunRecord(
     val packName: String,
@@ -72,7 +75,8 @@ data class RunRecord(
     val threads: Int,
     val repeatIndex: Int,
     val params: GenerationParams,
-    var status: String = "OK", // OK | FAIL | CRASH | TIMEOUT | SILENT
+    val mode: String = "unknown",
+    var status: RunStatus = RunStatus.OK,
     var error: String? = null,
     var timings: RunTimings = RunTimings(),
     var frames: Int = 0,
@@ -103,10 +107,11 @@ data class RunRecord(
         .put("textChars", text.length)
         .put("language", language)
         .put("speaker", speaker ?: JSONObject.NULL)
+        .put("mode", mode)
         .put("threads", threads)
         .put("repeatIndex", repeatIndex)
         .put("params", params.toJson())
-        .put("status", status)
+        .put("status", status.name)
         .put("error", error ?: JSONObject.NULL)
         .put("timings", timings.toJson())
         .put("frames", frames)
@@ -130,6 +135,7 @@ data class SuiteHeader(
     val suiteKind: String,
     val startedAtIso: String,
     val packs: List<PackInfo>,
+    val executionProvider: String = "CPU",
     val notes: List<String> = emptyList(),
 )
 
@@ -147,6 +153,15 @@ object ReportWriter {
         val packsArr = JSONArray()
         header.packs.forEach { p ->
             val m = p.manifest
+            val filesArr = JSONArray()
+            m?.files?.forEach { f ->
+                filesArr.put(
+                    JSONObject()
+                        .put("path", f.path)
+                        .put("size", f.size)
+                        .put("sha256", f.sha256)
+                )
+            }
             packsArr.put(
                 JSONObject()
                     .put("name", p.name)
@@ -156,6 +171,7 @@ object ReportWriter {
                     .put("sourceRepo", m?.sourceRepo ?: "")
                     .put("sourceRevision", m?.sourceRevision ?: "")
                     .put("license", m?.license ?: "")
+                    .put("files", filesArr)
             )
         }
         val runsArr = JSONArray()
@@ -176,6 +192,7 @@ object ReportWriter {
                 .put("abis", JSONArray(device.abis))
                 .put("ortVersion", device.ortVersion))
             .put("packs", packsArr)
+            .put("executionProvider", header.executionProvider)
             .put("notes", JSONArray(header.notes))
             .put("runs", runsArr)
         return root.toString(2)
@@ -184,7 +201,7 @@ object ReportWriter {
     /** perftest-compatible machine-greppable line (one per run). */
     fun resultLine(r: RunRecord): String {
         fun f(v: Double) = if (v < 0) "FAIL" else "%.3f".format(Locale.US, v)
-        return "RESULT|${r.packType}|${r.precisionDir}|${r.corpusId}|th${r.threads}|${r.status}" +
+        return "RESULT|${r.packType}|${r.precisionDir}|${r.corpusId}|th${r.threads}|${r.status.name}" +
             "|totalMs=${r.timings.totalSynthMs}|loadMs=${r.timings.loadMs}" +
             "|ttfaMs=${r.timings.firstChunkMs}|rtf=${f(r.rtf)}|vmHwmMb=${f(r.memory.vmHwmMb)}"
     }
@@ -198,7 +215,7 @@ object ReportWriter {
             "- 设备：${device.manufacturer} ${device.model}（SoC ${device.soc}，${device.cpus} 核，" +
                 "总内存 ${device.totalRamMb} MiB，Android ${device.androidRelease} / SDK ${device.sdkInt}）"
         )
-        sb.appendLine("- ORT：${device.ortVersion}（CPU EP）")
+        sb.appendLine("- ORT：${device.ortVersion}（${header.executionProvider} EP）")
         header.packs.forEach { p ->
             val m = p.manifest
             sb.appendLine(
@@ -211,7 +228,15 @@ object ReportWriter {
         sb.appendLine()
         sb.appendLine("| 语料 | 文本字数 | 总合成(s) | RTF | 首块(ms) | 首帧(ms) | VmHWM(MiB) | 音频(s) |")
         sb.appendLine("|---|---|---|---|---|---|---|---|")
-        val headline = runs.filter { it.threads == 4 && it.status == "OK" }
+        // Headline = threads=4 samples of ONE pack (int4 preferred, never blended).
+        val th4Ok = runs.filter { it.threads == 4 && it.status == RunStatus.OK }
+        val headlinePack = th4Ok.firstOrNull { it.precisionDir.contains("int4", ignoreCase = true) }?.packName
+            ?: th4Ok.firstOrNull()?.packName
+        val headline = if (headlinePack == null) emptyList() else th4Ok.filter { it.packName == headlinePack }
+        if (headlinePack != null) {
+            sb.appendLine("- Headline pack：$headlinePack（threads=4，中位数；其余 pack/线程见附录）")
+            sb.appendLine()
+        }
         if (headline.isEmpty()) {
             sb.appendLine("| （无 OK 运行） | | | | | | | |")
         } else {
@@ -239,9 +264,9 @@ object ReportWriter {
             .entries
             .sortedWith(compareBy({ it.key.first }, { it.key.second }, { it.key.third }))
             .forEach { (k, rs) ->
-                val ok = rs.filter { it.status == "OK" }
+                val ok = rs.filter { it.status == RunStatus.OK }
                 if (ok.isEmpty()) {
-                    sb.appendLine("| ${k.first} | ${k.second} | ${k.third} | ${rs.first().status} | | | | |")
+                    sb.appendLine("| ${k.first} | ${k.second} | ${k.third} | ${rs.first().status.name} | | | | |")
                 } else {
                     sb.appendLine(
                         "| %s | %d | %s | OK | %.3f | %.3f | %d | %.0f |".format(
@@ -254,13 +279,13 @@ object ReportWriter {
                     )
                 }
             }
-        val failures = runs.filter { it.status != "OK" }
+        val failures = runs.filter { it.status != RunStatus.OK }
         if (failures.isNotEmpty()) {
             sb.appendLine()
             sb.appendLine("## 异常项")
             sb.appendLine()
             failures.forEach { r ->
-                sb.appendLine("- ${r.packName} th${r.threads} ${r.corpusId} #${r.repeatIndex}: ${r.status}" +
+                sb.appendLine("- ${r.packName} th${r.threads} ${r.corpusId} #${r.repeatIndex}: ${r.status.name}" +
                     (r.error?.let { " — $it" } ?: ""))
             }
         }

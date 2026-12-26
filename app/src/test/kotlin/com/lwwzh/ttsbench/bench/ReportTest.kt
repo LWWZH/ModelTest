@@ -8,7 +8,7 @@ import org.junit.Test
 import java.io.File
 
 class ReportTest {
-    private fun record(threads: Int = 4, status: String = "OK", corpusId: String = "zh-short") =
+    private fun record(threads: Int = 4, status: RunStatus = RunStatus.OK, corpusId: String = "zh-short") =
         RunRecord(
             packName = "qwen3cv-int4",
             packType = "qwen3-tts-customvoice-onnx",
@@ -34,7 +34,7 @@ class ReportTest {
     private val device = DeviceInfo("testco", "Pixel Test", "Dimensity 9400+", 8, 16384, "15", 35, listOf("arm64-v8a"), "1.29.0")
 
     @Test fun jsonRoundTripsCoreFields() {
-        val header = SuiteHeader("QUICK", "2026-12-26T10:00:00Z", emptyList(), listOf("note1"))
+        val header = SuiteHeader("QUICK", "2026-12-26T10:00:00Z", emptyList(), notes = listOf("note1"))
         val json = JSONObject(ReportWriter.toJson(device, header, listOf(record())))
         assertEquals(1, json.getInt("schemaVersion"))
         assertEquals("Dimensity 9400+", json.getJSONObject("device").getString("soc"))
@@ -55,7 +55,7 @@ class ReportTest {
 
     @Test fun markdownListsFailures() {
         val header = SuiteHeader("QUICK", "t", emptyList())
-        val bad = record().apply { status = "CRASH"; error = "native crash" }
+        val bad = record().apply { status = RunStatus.CRASH; error = "native crash" }
         val md = ReportWriter.toMarkdown(device, header, listOf(bad))
         assertTrue(md.contains("CRASH"))
         assertTrue(md.contains("native crash"))

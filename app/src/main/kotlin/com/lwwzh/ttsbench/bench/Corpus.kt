@@ -4,12 +4,14 @@ import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 
+enum class TextLength { SHORT, LONG }
+
 /** One corpus entry: fixed test text + the speaker/language pairing used for it. */
 data class CorpusItem(
     val id: String,
     val language: String,
     val speaker: String,
-    val length: String,
+    val length: TextLength,
     val text: String,
 )
 
@@ -33,7 +35,11 @@ object Corpus {
                 id = o.getString("id"),
                 language = o.getString("language"),
                 speaker = o.getString("speaker"),
-                length = o.optString("length", ""),
+                length = if (o.optString("length", "").equals("long", ignoreCase = true)) {
+                    TextLength.LONG
+                } else {
+                    TextLength.SHORT
+                },
                 text = o.getString("text"),
             )
         }

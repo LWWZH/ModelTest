@@ -138,6 +138,10 @@ class ProbeClient(
         onProgress: (Int) -> Unit,
         cb: (Result<ItemOutcome>) -> Unit,
     ) {
+        if (pendingItem != null) {
+            cb(Result.failure(ItemError.Died("probe busy: item already in flight")))
+            return
+        }
         val m = messenger ?: run {
             cb(Result.failure(ItemError.Died("probe not connected")))
             return
@@ -176,7 +180,9 @@ class ProbeClient(
             })
         } catch (e: Exception) {
             itemTimeout?.let { mainHandler.removeCallbacks(it) }
+            itemTimeout = null
             pendingItem = null
+            pendingProgress = null
             cb(Result.failure(ItemError.MessageError("send", e.toString())))
         }
     }
@@ -204,7 +210,26 @@ class ProbeClient(
             try {
                 Process.killProcess(probePid)
             } catch (e: Exception) { }
+        } else {
+            // pid unknown (load never became ready): MSG_EXIT is handled on the
+            // service's binder thread and kills the process immediately, plus
+            // stopService tears down the (also startService'd) service.
+            try {
+                messenger?.send(Message.obtain(null, ProbeWire.MSG_EXIT))
+            } catch (e: Exception) { }
+            try {
+                context.stopService(Intent(context, ProbeService::class.java))
+            } catch (e: Exception) { }
         }
+    }
+
+    /** Activity teardown: ask probe to exit, drop the connection and timeouts. */
+    fun release() {
+        clearPending()
+        try {
+            messenger?.send(Message.obtain(null, ProbeWire.MSG_EXIT))
+        } catch (e: Exception) { }
+        cleanupConnection()
     }
 
     fun isConnected(): Boolean = messenger != null

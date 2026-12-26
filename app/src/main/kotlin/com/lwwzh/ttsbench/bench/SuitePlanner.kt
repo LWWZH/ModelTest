@@ -1,6 +1,6 @@
 package com.lwwzh.ttsbench.bench
 
-enum class SuiteKind { QUICK, FULL }
+enum class SuiteKind { QUICK, FULL, SINGLE }
 
 /** One executable unit: pack + threads + corpus text (+ warmup flag). */
 data class PlanItem(
@@ -35,6 +35,7 @@ object SuitePlanner {
                 selected = packs
                 threadsByPack = { FULL_THREADS }
             }
+            SuiteKind.SINGLE -> throw IllegalArgumentException("SINGLE is built directly, not planned")
         }
         val out = ArrayList<PlanItem>()
         for (pack in selected) {
@@ -52,7 +53,7 @@ object SuitePlanner {
 
     /** Per-item wall-clock timeout (protocol: 180s, long texts 300s). */
     fun timeoutMsFor(item: PlanItem): Long =
-        if (item.corpusItem.length == "long") 300_000L else 180_000L
+        if (item.corpusItem.length == TextLength.LONG) 300_000L else 180_000L
 
     fun measuredCount(plan: List<PlanItem>): Int = plan.count { !it.warmup }
 }

@@ -86,6 +86,8 @@ data class PackInfo(
     val dir: File,
     val manifest: PackManifest?,
     val totalBytes: Long,
+    /** Non-null when manifest.json exists but failed to parse (vs missing). */
+    val manifestError: String? = null,
 ) {
     val type: String get() = manifest?.type ?: "unknown"
     val precisionDir: String get() = manifest?.precisionDir ?: name
@@ -132,16 +134,21 @@ object PackStore {
         packsRoot.listFiles()?.sortedBy { it.name }?.forEach { dir ->
             if (!dir.isDirectory) return@forEach
             val mf = File(dir, "manifest.json")
-            val manifest = try {
-                if (mf.isFile) PackManifest.fromJson(mf.readText(Charsets.UTF_8)) else null
-            } catch (e: Exception) {
-                null
+            var manifest: PackManifest? = null
+            var manifestError: String? = null
+            if (mf.isFile) {
+                try {
+                    manifest = PackManifest.fromJson(mf.readText(Charsets.UTF_8))
+                } catch (e: Exception) {
+                    manifestError = e.toString()
+                }
             }
             out += PackInfo(
                 name = dir.name,
                 dir = dir,
                 manifest = manifest,
                 totalBytes = Storage.dirSize(dir),
+                manifestError = manifestError,
             )
         }
         return out

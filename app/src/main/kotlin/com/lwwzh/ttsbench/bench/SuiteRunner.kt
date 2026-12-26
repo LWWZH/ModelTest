@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import com.lwwzh.ttsbench.probe.ItemError
 import com.lwwzh.ttsbench.probe.LoadError
@@ -19,11 +21,15 @@ import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+/** Battery snapshot for guard checks. */
+data class BatteryState(val percent: Int, val plugged: Boolean)
+
 /**
  * Sequential suite executor: groups the plan by (pack, threads), loads each
- * group in a fresh probe process, runs warmup+repeats, records failures
- * without aborting, and writes report.json/summary.md/log.txt + zip bundle.
- * All callbacks arrive on the main thread (ProbeClient guarantees it).
+ * group in a fresh probe process (with a warmup item first, also after a
+ * mid-group restart), runs warmup+repeats, records failures without
+ * aborting, and writes report.json/summary.md/log.txt + zip bundle.
+ * Pack verification (full sha256) and zipping run off the main thread.
  */
 class SuiteRunner(
     private val context: Context,
@@ -32,12 +38,15 @@ class SuiteRunner(
 ) {
     @Volatile var stopped: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val logLines = ArrayList<String>()
     private val records = ArrayList<RunRecord>()
     private var wakeLock: PowerManager.WakeLock? = null
     private var ortVersion: String = "unknown"
     private var currentLoadMs: Long = -1
+    private var currentMode: String = "unknown"
     private var startedAtIso: String = isoNow()
+    private var active: Boolean = false
 
     private fun logLine(s: String) {
         logLines += s
@@ -49,15 +58,21 @@ class SuiteRunner(
         packsByName: Map<String, PackInfo>,
         outDir: File?, // null = single-run mode (wav path comes from singleWav)
         singleWav: File? = null,
-        suiteKind: String = "SINGLE",
+        suiteKind: SuiteKind = SuiteKind.SINGLE,
         notes: List<String> = emptyList(),
         onProgress: (label: String, frames: Int) -> Unit = { _, _ -> },
         onItem: (RunRecord) -> Unit = {},
         onDone: (runs: List<RunRecord>, zip: File?) -> Unit,
     ) {
+        if (active) {
+            logLine("suite already running - ignored")
+            return
+        }
+        active = true
         stopped = false
         records.clear()
         logLines.clear()
+        verifiedPacks.clear()
         startedAtIso = isoNow()
         singleMode = outDir == null
         this.plan = plan
@@ -80,7 +95,7 @@ class SuiteRunner(
     private var outDir: File? = null
     private var singleWavFile: File? = null
     private var singleMode: Boolean = false
-    private var suiteKind: String = "SINGLE"
+    private var suiteKind: SuiteKind = SuiteKind.SINGLE
     private var notes: List<String> = emptyList()
     private var onProgress: (String, Int) -> Unit = { _, _ -> }
     private var onItem: (RunRecord) -> Unit = {}
@@ -98,25 +113,31 @@ class SuiteRunner(
         val pack = packsByName[first.packName]
         if (pack == null) {
             logLine("unknown pack ${first.packName} - skipping group")
-            failRemaining(group, 0, "pack not found: ${first.packName}")
+            failRemaining(group, RunStatus.FAIL, "pack not found: ${first.packName}")
             nextGroup(index + 1)
             return
         }
         if (first.packName !in verifiedPacks) {
-            logLine("verifying pack ${pack.name} (${Storage.humanBytes(pack.totalBytes)})...")
-            val v = pack.verify()
-            logLine("pack verify: ${v.summary}")
-            if (!v.ok) {
-                failRemaining(group, 0, "pack verify failed: ${v.summary}")
-                nextGroup(index + 1)
-                return
-            }
-            verifiedPacks += first.packName
+            logLine("verifying pack ${pack.name} (${Storage.humanBytes(pack.totalBytes)}, background)...")
+            Thread({
+                val v = pack.verify()
+                mainHandler.post {
+                    logLine("pack verify: ${v.summary}")
+                    if (!v.ok) {
+                        failRemaining(group, RunStatus.FAIL, "pack verify failed: ${v.summary}")
+                        nextGroup(index + 1)
+                    } else {
+                        verifiedPacks += first.packName
+                        loadGroup(index, group, group, restartCount = 0)
+                    }
+                }
+            }, "pack-verify").start()
+            return
         }
-        loadGroup(index, group, restartCount = 0)
+        loadGroup(index, group, group, restartCount = 0)
     }
 
-    private fun loadGroup(index: Int, group: List<PlanItem>, restartCount: Int) {
+    private fun loadGroup(index: Int, group: List<PlanItem>, work: List<PlanItem>, restartCount: Int) {
         val first = group.first()
         val pack = packsByName[first.packName]!!
         logLine("loading ${pack.name} (${pack.precisionDir}) threads=${first.threads} in probe...")
@@ -124,106 +145,112 @@ class SuiteRunner(
             res.onSuccess { load ->
                 ortVersion = load.ortVersion
                 currentLoadMs = load.loadMs
+                currentMode = load.modes.firstOrNull() ?: "unknown"
                 logLine(
                     "probe ready pid=${load.pid} load=${load.loadMs}ms ort=$ortVersion " +
-                        "speakers=${load.speakers.size} languages=${load.languages.size}"
+                        "mode=$currentMode speakers=${load.speakers.size} languages=${load.languages.size}"
                 )
-                runItems(index, group, 0, restartCount)
+                runItems(index, group, work, restartCount)
             }
             res.onFailure { e ->
                 val desc = describeLoadError(e)
                 logLine("probe load FAILED ($desc)")
-                failRemaining(group, 0, "probe load failed: $desc")
+                failRemaining(work, RunStatus.FAIL, "probe load failed: $desc")
                 client.shutdown { nextGroup(index + 1) }
             }
         }
     }
 
-    private fun runItems(index: Int, group: List<PlanItem>, pos: Int, restarts: Int) {
+    private fun runItems(index: Int, group: List<PlanItem>, work: List<PlanItem>, restarts: Int) {
         if (stopped) {
             client.shutdown { nextGroup(index + 1) }
             return
         }
-        if (pos >= group.size) {
+        if (work.isEmpty()) {
             client.shutdown { nextGroup(index + 1) }
             return
         }
-        val item = group[pos]
-        val pack = packsByName[item.packName]!!
-        val wavFile: File = when {
-            singleMode -> singleWavFile!!
-            item.warmup -> File(outDir, "runs/warmup_${item.corpusItem.id}_th${item.threads}.wav")
-            else -> File(outDir, "runs/${item.corpusItem.id}_th${item.threads}_r${item.repeatIndex}.wav")
+        // Thermal guard: pause between items while SEVERE (max 5 min).
+        val thermal = thermalStatus(context)
+        if (thermal >= 3) {
+            pauseThermal(index, group, work, restarts, waitedMs = 0)
+            return
         }
-        wavFile.parentFile?.mkdirs()
+        // Battery guard: unplugged + <20% aborts the remaining work.
+        val battery = batteryState(context)
+        if (battery.percent in 0..19 && !battery.plugged) {
+            logLine("battery guard: ${battery.percent}% unplugged - aborting remaining work")
+            failRemaining(work, RunStatus.FAIL, "battery ${battery.percent}% unplugged (guard abort)")
+            client.shutdown { nextGroup(index + 1) }
+            return
+        }
+
+        val item = work.first()
+        val rest = work.drop(1)
+        val pack = packsByName[item.packName]!!
+        val wavOut: File = wavFileFor(item)
+        wavOut.parentFile?.mkdirs()
         val label = "${item.packName} th${item.threads} ${item.corpusItem.id}" +
             if (item.warmup) " warmup" else " r${item.repeatIndex}"
         logLine("run $label (${item.corpusItem.text.length} chars, ${item.corpusItem.language}/${item.corpusItem.speaker})")
-        val batteryBefore = batteryPct(context)
+        val batteryBefore = batteryState(context)
         client.runItem(
             text = item.corpusItem.text,
             language = item.corpusItem.language,
             speaker = item.corpusItem.speaker,
             params = GenerationParams(),
-            wavFile = wavFile,
+            wavFile = wavOut,
             timeoutMs = SuitePlanner.timeoutMsFor(item),
             onProgress = { frames -> onProgress(label, frames) },
         ) { res ->
-            val batteryAfter = batteryPct(context)
+            val batteryAfter = batteryState(context)
             res.onSuccess { outcome ->
                 if (item.warmup) {
-                    wavFile.delete()
+                    wavOut.delete()
                     logLine(
                         "warmup done: total=${outcome.totalMs}ms frontend=${outcome.frontendMs} " +
                             "prefill=${outcome.prefillMs} decode=${outcome.decodeMs} vocoder=${outcome.vocoderMs} " +
                             "frames=${outcome.frames}"
                     )
-                    runItems(index, group, pos + 1, restarts)
+                    runItems(index, group, rest, restarts)
                 } else {
-                    val record = RunRecord(
-                        packName = pack.name,
-                        packType = pack.type,
-                        precisionDir = pack.precisionDir,
-                        corpusId = item.corpusItem.id,
-                        text = item.corpusItem.text,
-                        language = item.corpusItem.language,
-                        speaker = item.corpusItem.speaker,
-                        threads = item.threads,
-                        repeatIndex = item.repeatIndex,
-                        params = GenerationParams(),
-                        status = if (outcome.silent) "SILENT" else "OK",
-                        frames = outcome.frames,
-                        audioDurationS = outcome.durationS,
-                        sampleRate = outcome.sampleRate,
-                        batteryBeforePct = batteryBefore,
-                        batteryAfterPct = batteryAfter,
-                        thermalBefore = outcome.thermalBefore,
-                        thermalAfter = outcome.thermalAfter,
-                        cpuPercent = outcome.cpuPercent,
-                        rms = outcome.rms,
-                        peakAbs = outcome.peakAbs,
-                        clipped = outcome.clipped,
-                        wavFile = wavFile.name,
-                    ).apply {
-                        timings.loadMs = currentLoadMs
-                        timings.frontendMs = outcome.frontendMs
-                        timings.prefillMs = outcome.prefillMs
-                        timings.decodeMs = outcome.decodeMs
-                        timings.vocoderMs = outcome.vocoderMs
-                        timings.totalSynthMs = outcome.totalMs
-                        timings.firstFrameMs = outcome.firstFrameMs
-                        timings.firstChunkMs = outcome.firstChunkMs
-                        memory.pssBeforeMb = outcome.pssBeforeMb
-                        memory.pssAfterMb = outcome.pssAfterMb
-                        memory.vmHwmMb = outcome.vmHwmMb
-                        memory.vmRssMb = outcome.vmRssMb
-                        memory.nativePeakMb = outcome.nativePeakMb
-                        memory.javaPeakMb = outcome.javaPeakMb
+                    val record = baseRecord(item, pack).apply {
+                        status = if (outcome.silent) RunStatus.SILENT else RunStatus.OK
+                        frames = outcome.frames
+                        audioDurationS = outcome.durationS
+                        sampleRate = outcome.sampleRate
+                        batteryBeforePct = batteryBefore.percent
+                        batteryAfterPct = batteryAfter.percent
+                        thermalBefore = outcome.thermalBefore
+                        thermalAfter = outcome.thermalAfter
+                        cpuPercent = outcome.cpuPercent
+                        rms = outcome.rms
+                        peakAbs = outcome.peakAbs
+                        clipped = outcome.clipped
+                        wavFile = wavOut.name
+                    }
+                    record.timings.apply {
+                        loadMs = currentLoadMs
+                        frontendMs = outcome.frontendMs
+                        prefillMs = outcome.prefillMs
+                        decodeMs = outcome.decodeMs
+                        vocoderMs = outcome.vocoderMs
+                        totalSynthMs = outcome.totalMs
+                        firstFrameMs = outcome.firstFrameMs
+                        firstChunkMs = outcome.firstChunkMs
+                    }
+                    record.memory.apply {
+                        pssBeforeMb = outcome.pssBeforeMb
+                        pssAfterMb = outcome.pssAfterMb
+                        vmHwmMb = outcome.vmHwmMb
+                        vmRssMb = outcome.vmRssMb
+                        nativePeakMb = outcome.nativePeakMb
+                        javaPeakMb = outcome.javaPeakMb
                     }
                     records += record
                     onItem(record)
                     logLine(ReportWriter.resultLine(record))
-                    runItems(index, group, pos + 1, restarts)
+                    runItems(index, group, rest, restarts)
                 }
             }
             res.onFailure { e ->
@@ -231,74 +258,96 @@ class SuiteRunner(
                 logLine("run $label FAILED status=$status : ${desc.take(300)}")
                 var recorded = false
                 if (!item.warmup) {
-                    val pack2 = pack
-                    val record = RunRecord(
-                        packName = pack2.name,
-                        packType = pack2.type,
-                        precisionDir = pack2.precisionDir,
-                        corpusId = item.corpusItem.id,
-                        text = item.corpusItem.text,
-                        language = item.corpusItem.language,
-                        speaker = item.corpusItem.speaker,
-                        threads = item.threads,
-                        repeatIndex = item.repeatIndex,
-                        params = GenerationParams(),
-                        status = status,
-                        error = desc.take(1000),
-                        batteryBeforePct = batteryBefore,
-                        batteryAfterPct = batteryAfter,
-                    )
+                    val record = baseRecord(item, pack).apply {
+                        this.status = status
+                        error = desc.take(1000)
+                        batteryBeforePct = batteryBefore.percent
+                        batteryAfterPct = batteryAfter.percent
+                        timings.loadMs = currentLoadMs
+                    }
                     records += record
                     onItem(record)
+                    logLine(ReportWriter.resultLine(record))
                     recorded = true
                 }
                 // Probe state is unknown after a failure: restart the group
-                // process before continuing (bounded restarts per group).
-                val retryPos = if (!recorded) pos else pos + 1
-                restartGroup(index, group, retryPos, restarts, desc)
+                // process before continuing (bounded restarts per group,
+                // warmup re-run first in the fresh process).
+                val nextWork = if (!recorded) work else rest
+                restartGroup(index, group, nextWork, restarts, status, desc)
             }
         }
     }
 
-    private fun restartGroup(index: Int, group: List<PlanItem>, retryPos: Int, restarts: Int, cause: String) {
+    private fun pauseThermal(index: Int, group: List<PlanItem>, work: List<PlanItem>, restarts: Int, waitedMs: Long) {
+        if (stopped) {
+            client.shutdown { nextGroup(index + 1) }
+            return
+        }
+        val thermal = thermalStatus(context)
+        if (thermal < 3) {
+            logLine("thermal recovered (status=$thermal) after ${waitedMs}ms pause")
+            runItems(index, group, work, restarts)
+            return
+        }
+        if (waitedMs >= 300_000) {
+            logLine("thermal guard: still SEVERE (status=$thermal) after 5 min - aborting remaining work")
+            failRemaining(work, RunStatus.FAIL, "thermal severe after 5 min pause (status=$thermal)")
+            client.shutdown { nextGroup(index + 1) }
+            return
+        }
+        if (waitedMs == 0L) logLine("thermal SEVERE (status=$thermal) - pausing between items...")
+        mainHandler.postDelayed({ pauseThermal(index, group, work, restarts, waitedMs + 30_000) }, 30_000)
+    }
+
+    private fun restartGroup(
+        index: Int,
+        group: List<PlanItem>,
+        nextWork: List<PlanItem>,
+        restarts: Int,
+        lastStatus: RunStatus,
+        cause: String,
+    ) {
         if (stopped) {
             client.shutdown { nextGroup(index + 1) }
             return
         }
         if (restarts >= 2) {
-            logLine("restart budget exhausted (${cause.take(120)}); failing remaining group items")
-            failRemaining(group, retryPos, "probe restart budget exhausted after: ${cause.take(200)}")
+            logLine("restart budget exhausted (${cause.take(120)}); failing remaining group items as $lastStatus")
+            failRemaining(nextWork, lastStatus, "probe restart budget exhausted after: ${cause.take(200)}")
             client.shutdown { nextGroup(index + 1) }
             return
         }
         logLine("restarting probe (restart ${restarts + 1})...")
         client.shutdown {
-            loadGroupWithResume(index, group, retryPos, restarts + 1)
+            loadGroup(index, group, withWarmup(group, nextWork), restarts + 1)
         }
     }
 
-    private fun loadGroupWithResume(index: Int, group: List<PlanItem>, resumePos: Int, restarts: Int) {
-        val first = group.first()
-        val pack = packsByName[first.packName]!!
-        client.startVariant(pack.dir, pack.precisionDir, first.threads) { res ->
-            res.onSuccess { load ->
-                ortVersion = load.ortVersion
-                currentLoadMs = load.loadMs
-                logLine("probe reloaded pid=${load.pid} load=${load.loadMs}ms")
-                runItems(index, group, resumePos, restarts)
-            }
-            res.onFailure { e ->
-                val desc = describeLoadError(e)
-                logLine("probe reload FAILED ($desc)")
-                failRemaining(group, resumePos, "probe reload failed: $desc")
-                client.shutdown { nextGroup(index + 1) }
-            }
-        }
+    /** Prepend the same-corpus warmup item so a fresh process is warmed before measured repeats. */
+    private fun withWarmup(group: List<PlanItem>, work: List<PlanItem>): List<PlanItem> {
+        val first = work.firstOrNull() ?: return work
+        if (first.warmup) return work
+        val warm = group.firstOrNull { it.warmup && it.corpusItem.id == first.corpusItem.id } ?: return work
+        return listOf(warm) + work
     }
 
-    private fun failRemaining(group: List<PlanItem>, fromPos: Int, error: String) {
-        for (i in fromPos until group.size) {
-            val item = group[i]
+    private fun baseRecord(item: PlanItem, pack: PackInfo): RunRecord = RunRecord(
+        packName = pack.name,
+        packType = pack.type,
+        precisionDir = pack.precisionDir,
+        corpusId = item.corpusItem.id,
+        text = item.corpusItem.text,
+        language = item.corpusItem.language,
+        speaker = item.corpusItem.speaker,
+        threads = item.threads,
+        repeatIndex = item.repeatIndex,
+        params = GenerationParams(),
+        mode = currentMode,
+    )
+
+    private fun failRemaining(items: List<PlanItem>, status: RunStatus, error: String) {
+        for (item in items) {
             if (item.warmup) continue
             val pack = packsByName[item.packName]
             val record = RunRecord(
@@ -312,35 +361,61 @@ class SuiteRunner(
                 threads = item.threads,
                 repeatIndex = item.repeatIndex,
                 params = GenerationParams(),
-                status = "FAIL",
+                mode = currentMode,
+                status = status,
                 error = error,
-            )
+                batteryBeforePct = batteryState(context).percent,
+                batteryAfterPct = batteryState(context).percent,
+            ).apply { timings.loadMs = currentLoadMs }
             records += record
             onItem(record)
+            logLine(ReportWriter.resultLine(record))
+        }
+    }
+
+    private fun wavFileFor(item: PlanItem): File {
+        if (singleMode) return singleWavFile!!
+        val dir = File(outDir, "runs")
+        val safePack = item.packName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return if (item.warmup) {
+            File(dir, "warmup_${safePack}_${item.corpusItem.id}_th${item.threads}.wav")
+        } else {
+            File(dir, "${safePack}_${item.corpusItem.id}_th${item.threads}_r${item.repeatIndex}.wav")
         }
     }
 
     private fun finish() {
         releaseWakeLock()
-        var zip: File? = null
+        val done = onDone
+        val runsCopy = ArrayList(records)
         val out = outDir
-        if (!singleMode && out != null) {
+        if (singleMode || out == null) {
+            active = false
+            done(runsCopy, null)
+            return
+        }
+        // Report + zip on a background thread; callback back on main.
+        val device = deviceInfo(context, ortVersion)
+        val headerPacks = plan.map { it.packName }.distinct().mapNotNull { packsByName[it] }
+        val header = SuiteHeader(
+            suiteKind = suiteKind.name,
+            startedAtIso = startedAtIso,
+            packs = headerPacks,
+            notes = notes,
+        )
+        val logSnapshot = ArrayList(logLines)
+        Thread({
+            var zip: File? = null
+            var writeError: String? = null
             try {
                 out.mkdirs()
-                val device = deviceInfo(context, ortVersion)
-                val header = SuiteHeader(
-                    suiteKind = suiteKind,
-                    startedAtIso = startedAtIso,
-                    packs = packsByName.values.toList(),
-                    notes = notes,
-                )
                 File(out, "report.json").writeText(
-                    ReportWriter.toJson(device, header, records), Charsets.UTF_8
+                    ReportWriter.toJson(device, header, runsCopy), Charsets.UTF_8
                 )
                 File(out, "summary.md").writeText(
-                    ReportWriter.toMarkdown(device, header, records), Charsets.UTF_8
+                    ReportWriter.toMarkdown(device, header, runsCopy), Charsets.UTF_8
                 )
-                File(out, "log.txt").writeText(logLines.joinToString("\n"), Charsets.UTF_8)
+                File(out, "log.txt").writeText(logSnapshot.joinToString("\n"), Charsets.UTF_8)
                 val deviceTxt = buildString {
                     appendLine("manufacturer=${device.manufacturer}")
                     appendLine("model=${device.model}")
@@ -350,19 +425,22 @@ class SuiteRunner(
                     appendLine("android=${device.androidRelease} sdk=${device.sdkInt}")
                     appendLine("abis=${device.abis.joinToString(",")}")
                     appendLine("ort=${device.ortVersion}")
+                    appendLine("executionProvider=${header.executionProvider}")
                 }
                 File(out, "device.txt").writeText(deviceTxt, Charsets.UTF_8)
                 zip = File(out.parentFile, out.name + ".zip")
                 zipDirectory(out, zip)
-                logLine("bundle written: ${zip.absolutePath}")
             } catch (e: Exception) {
-                logLine("report write FAILED: ${e.stackTraceToString().take(500)}")
+                writeError = e.stackTraceToString().take(500)
             }
-        }
-        val done = onDone
-        val runsCopy = ArrayList(records)
-        // singleMode: caller reads wav from singleWavFile directly
-        done(runsCopy, zip)
+            val zipFile = zip
+            val err = writeError
+            mainHandler.post {
+                active = false
+                if (err != null) logLine("report write FAILED: $err") else logLine("bundle written: ${zipFile?.absolutePath}")
+                done(runsCopy, zipFile)
+            }
+        }, "report-write").start()
     }
 
     private fun describeLoadError(e: Throwable): String = when (e) {
@@ -372,12 +450,12 @@ class SuiteRunner(
         else -> e.toString().take(600)
     }
 
-    private fun describeItemError(e: Throwable): Pair<String, String> {
+    private fun describeItemError(e: Throwable): Pair<RunStatus, String> {
         return when (e) {
-            is ItemError.MessageError -> "FAIL" to "${e.stage}: ${e.detailMessage.take(800)}"
-            is ItemError.Died -> "CRASH" to e.detail
-            is ItemError.Timeout -> "TIMEOUT" to "item timeout"
-            else -> "FAIL" to e.toString().take(800)
+            is ItemError.MessageError -> RunStatus.FAIL to "${e.stage}: ${e.detailMessage.take(800)}"
+            is ItemError.Died -> RunStatus.CRASH to e.detail
+            is ItemError.Timeout -> RunStatus.TIMEOUT to "item timeout"
+            else -> RunStatus.FAIL to e.toString().take(800)
         }
     }
 
@@ -386,7 +464,9 @@ class SuiteRunner(
             val pm = context.getSystemService(PowerManager::class.java)
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ttsbench:suite")
             wakeLock?.acquire(6 * 60 * 60 * 1000L)
-        } catch (e: Exception) { }
+        } catch (e: Exception) {
+            logLine("WakeLock acquire failed: $e")
+        }
     }
 
     private fun releaseWakeLock() {
@@ -403,14 +483,30 @@ class SuiteRunner(
             return fmt.format(Date())
         }
 
-        fun batteryPct(context: Context): Int {
+        fun batteryState(context: Context): BatteryState {
             return try {
                 val intent = context.registerReceiver(
                     null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
                 )
                 val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
                 val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                if (level < 0 || scale <= 0) -1 else level * 100 / scale
+                val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                BatteryState(
+                    percent = if (level < 0 || scale <= 0) -1 else level * 100 / scale,
+                    plugged = plugged != 0,
+                )
+            } catch (e: Exception) {
+                BatteryState(-1, false)
+            }
+        }
+
+        /** PowerManager thermal status (THERMAL_STATUS_SEVERE=3), API29+; -1 below. */
+        fun thermalStatus(context: Context): Int {
+            return try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val pm = context.getSystemService(PowerManager::class.java)
+                    pm?.currentThermalStatus ?: -1
+                } else -1
             } catch (e: Exception) {
                 -1
             }

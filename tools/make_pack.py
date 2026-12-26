@@ -42,13 +42,15 @@ def main() -> int:
     ap.add_argument("--out-root", default="models")
     ap.add_argument("--onnx-repo", default=ONNX_REPO)
     ap.add_argument("--upstream-repo", default=UPSTREAM_REPO)
+    ap.add_argument("--onnx-revision", default=None, help="pin onnx repo revision (default: current HEAD, recorded in manifest)")
+    ap.add_argument("--upstream-revision", default=None, help="pin upstream repo revision (default: current HEAD, recorded in manifest)")
     args = ap.parse_args()
 
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
-    onnx_sha = api.model_info(args.onnx_repo).sha
-    up_sha = api.model_info(args.upstream_repo).sha
+    onnx_sha = api.model_info(args.onnx_repo, revision=args.onnx_revision).sha if args.onnx_revision else api.model_info(args.onnx_repo).sha
+    up_sha = api.model_info(args.upstream_repo, revision=args.upstream_revision).sha if args.upstream_revision else api.model_info(args.upstream_repo).sha
     up_files = [f for f in UPSTREAM_FILES if f in set(api.list_repo_files(args.upstream_repo, revision=up_sha))]
     print(f"onnx repo  {args.onnx_repo}@{onnx_sha[:12]} dir={args.precision}")
     print(f"upstream   {args.upstream_repo}@{up_sha[:12]} files={up_files}")
@@ -84,8 +86,11 @@ def main() -> int:
             backend = AutoTokenizer.from_pretrained(str(pack / "upstream"), trust_remote_code=True).backend_tokenizer
             backend.save(str(tok_json))
             print(f"generated upstream/tokenizer.json ({tok_json.stat().st_size/1e6:.1f} MB)")
-        except Exception as e:  # keep pack usable for desktop preflight at least
-            print(f"[warn] tokenizer.json generation failed: {e}", file=sys.stderr)
+        except Exception as e:
+            # A pack without tokenizer.json cannot run on Android (desktop
+            # preflight would mask this) - fail loudly instead.
+            print(f"tokenizer.json generation failed: {e}", file=sys.stderr)
+            return 1
     for name in ("inference.py", "STATUS.md"):
         src = onnx_dir / name
         if src.is_file():

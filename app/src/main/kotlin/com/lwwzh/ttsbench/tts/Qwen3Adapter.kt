@@ -21,12 +21,11 @@ import kotlin.random.Random
  * voice cloning is a Base-model feature and intentionally absent.
  */
 class Qwen3Adapter : TtsBackend {
-    override val type: String = "qwen3-tts-customvoice-onnx"
+    override val type: String = TYPE
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val sessions = HashMap<String, OrtSession>()
     private var pastNames: List<String> = emptyList()
-    private var packDir: File? = null
     private var config: JSONObject? = null
     private var tokenizer: BpeTokenizer? = null
     private var ortVersion: String = ""
@@ -41,7 +40,7 @@ class Qwen3Adapter : TtsBackend {
 
     private fun cfg(): JSONObject = config ?: error("adapter not loaded")
 
-    private fun tc(): JSONObject = cfg().getJSONObject("talker_config")
+    private fun talkerConfig(): JSONObject = cfg().getJSONObject("talker_config")
 
     override fun capabilities(packDir: File): Capabilities {
         val up = File(packDir, "upstream/config.json")
@@ -69,7 +68,6 @@ class Qwen3Adapter : TtsBackend {
     ): LoadResult {
         close()
         val t0 = System.nanoTime()
-        this.packDir = packDir
         config = JSONObject(File(packDir, "upstream/config.json").readText())
         tokenizer = BpeTokenizer.fromTokenizerJson(
             File(packDir, "upstream/tokenizer.json").readText()
@@ -109,12 +107,16 @@ class Qwen3Adapter : TtsBackend {
             return s
         }
 
-        textEmbed = open("text_embed")
-        codecEmbed = open("codec_embed")
-        talkerCache = open("talker_cache")
-        codePredictor = open("code_predictor")
-        residualEmbed = open("residual_embed")
-        tokDecoder = open("tok_decoder")
+        try {
+            textEmbed = open("text_embed")
+            codecEmbed = open("codec_embed")
+            talkerCache = open("talker_cache")
+            codePredictor = open("code_predictor")
+            residualEmbed = open("residual_embed")
+            tokDecoder = open("tok_decoder")
+        } finally {
+            try { options.close() } catch (e: Exception) { }
+        }
         if (listOf(textEmbed, codecEmbed, talkerCache, codePredictor, residualEmbed, tokDecoder)
                 .any { it == null }
         ) {
@@ -151,6 +153,9 @@ class Qwen3Adapter : TtsBackend {
         sessions.clear()
         textEmbed = null; codecEmbed = null; talkerCache = null
         codePredictor = null; residualEmbed = null; tokDecoder = null
+        config = null
+        tokenizer = null
+        pastNames = emptyList()
     }
 
     private fun layerIndexOf(name: String): Int {
@@ -340,37 +345,24 @@ class Qwen3Adapter : TtsBackend {
         return out
     }
 
-    private fun embedText(ids: IntArray): Pair<FloatArray, Int> {
+    /** Shared [1,T] -> [1,T,H] embedding-graph call (text/codec/residual). */
+    private fun embed(session: OrtSession, inputName: String, ids: IntArray): Pair<FloatArray, Int> {
         val tensor = makeTensor(
-            textEmbed!!, "text_ids",
+            session, inputName,
             longs = ids.map { it.toLong() }.toLongArray(),
             shape = longArrayOf(1, ids.size.toLong()),
         )
-        val (vals, shape) = run(textEmbed!!, mapOf("text_ids" to tensor)).first()
+        val (vals, shape) = run(session, mapOf(inputName to tensor)).first()
         val h = if (shape.size == 3) shape[2].toInt() else vals.size / maxOf(1, ids.size)
         return vals to h
     }
 
-    private fun embedCodec(ids: IntArray): Pair<FloatArray, Int> {
-        val tensor = makeTensor(
-            codecEmbed!!, "codec_ids",
-            longs = ids.map { it.toLong() }.toLongArray(),
-            shape = longArrayOf(1, ids.size.toLong()),
-        )
-        val (vals, shape) = run(codecEmbed!!, mapOf("codec_ids" to tensor)).first()
-        val h = if (shape.size == 3) shape[2].toInt() else vals.size / maxOf(1, ids.size)
-        return vals to h
-    }
+    private fun embedText(ids: IntArray): Pair<FloatArray, Int> = embed(textEmbed!!, "text_ids", ids)
 
-    private fun stepEmbed(codes16: IntArray): FloatArray {
-        val tensor = makeTensor(
-            residualEmbed!!, "codec_ids",
-            longs = codes16.map { it.toLong() }.toLongArray(),
-            shape = longArrayOf(1, 16),
-        )
-        val (vals, _) = run(residualEmbed!!, mapOf("codec_ids" to tensor)).first()
-        return vals
-    }
+    private fun embedCodec(ids: IntArray): Pair<FloatArray, Int> = embed(codecEmbed!!, "codec_ids", ids)
+
+    private fun stepEmbed(codes16: IntArray): FloatArray =
+        embed(residualEmbed!!, "codec_ids", codes16).first
 
     // ── synthesis ─────────────────────────────────────────────────────────────
 
@@ -380,7 +372,7 @@ class Qwen3Adapter : TtsBackend {
         onProgress: (framesDone: Int) -> Unit,
     ): SynthResult {
         val cfgRoot = cfg()
-        val t = tc()
+        val t = talkerConfig()
         val tok = tokenizer ?: error("tokenizer not loaded")
         val p = request.params
         val timings = StageTimings()
@@ -466,12 +458,14 @@ class Qwen3Adapter : TtsBackend {
         // KV tensors need special handling: run() closes its result (freeing
         // them), so the cached loop uses talkerCacheStepRaw which keeps the
         // present tensors alive until the caller closes them.
+        val initialPast = past
         val (logits0, hidden0, pastAfter0) = talkerCacheStepRaw(
             talkerIn, t0Len, h,
             LongArray(3 * t0Len) { idx -> (idx % t0Len).toLong() },
             t0Len,
-            past,
+            initialPast,
         )
+        initialPast.forEach { try { it.close() } catch (e: Exception) { } }
         past = pastAfter0
         timings.prefillMs = nanoMs(tPrefill)
         var logits = logits0
@@ -487,25 +481,25 @@ class Qwen3Adapter : TtsBackend {
         var decodedUpToFrame = 0
 
         fun decodeChunk(frameStart: Int, frameCount: Int, isTail: Boolean) {
-            val codesChunk = IntArray(25 * 16)
-            val real = minOf(frameCount, 25)
+            val codesChunk = IntArray(DEC_FRAMES * 16)
+            val real = minOf(frameCount, DEC_FRAMES)
             for (f in 0 until real) {
                 allCodes[frameStart + f].copyInto(codesChunk, f * 16)
             }
-            if (isTail && real < 25 && real > 0) {
-                for (f in real until 25) {
+            if (isTail && real < DEC_FRAMES && real > 0) {
+                for (f in real until DEC_FRAMES) {
                     allCodes[frameStart + (f % real)].copyInto(codesChunk, f * 16)
                 }
             }
             val tDec = System.nanoTime()
             val out = run(
                 tokDecoder!!,
-                mapOf("audio_codes" to makeTensor(tokDecoder!!, "audio_codes", longs = codesChunk.map { it.toLong() }.toLongArray(), shape = longArrayOf(1, 25, 16))),
+                mapOf("audio_codes" to makeTensor(tokDecoder!!, "audio_codes", longs = codesChunk.map { it.toLong() }.toLongArray(), shape = longArrayOf(1, DEC_FRAMES.toLong(), 16))),
             ).first()
             vocoderMs += nanoMs(tDec)
             var samples = out.first
-            if (isTail && real in 1 until 25) {
-                val keep = Math.round(samples.size * real / 25.0).toInt()
+            if (isTail && real in 1 until DEC_FRAMES) {
+                val keep = Math.round(samples.size * real / DEC_FRAMES.toDouble()).toInt()
                 samples = samples.copyOf(minOf(keep, samples.size))
             }
             if (timings.firstChunkMs == null) {
@@ -515,6 +509,7 @@ class Qwen3Adapter : TtsBackend {
             onChunk(AudioChunk(samples, SAMPLE_RATE))
         }
 
+        try {
         for (step in 0 until p.maxNewTokens) {
             val v = if (logits.second.size == 3) logits.second[2].toInt() else vocab
             val firstRow = DoubleArray(v) { i ->
@@ -545,10 +540,10 @@ class Qwen3Adapter : TtsBackend {
             if (timings.firstFrameMs == null) timings.firstFrameMs = nanoMs(tStart)
             onProgress(allCodes.size)
 
-            // incremental vocoder: decode each complete 25-frame chunk now
-            while (allCodes.size - decodedUpToFrame >= 25) {
-                decodeChunk(decodedUpToFrame, 25, isTail = false)
-                decodedUpToFrame += 25
+            // incremental vocoder: decode each complete DEC_FRAMES chunk now
+            while (allCodes.size - decodedUpToFrame >= DEC_FRAMES) {
+                decodeChunk(decodedUpToFrame, DEC_FRAMES, isTail = false)
+                decodedUpToFrame += DEC_FRAMES
             }
 
             val nxt = addInto(stepEmbed(codes16), trailing)
@@ -569,7 +564,9 @@ class Qwen3Adapter : TtsBackend {
             decodeChunk(decodedUpToFrame, remaining, isTail = true)
             decodedUpToFrame = allCodes.size
         }
-        past.forEach { try { it.close() } catch (e: Exception) { } }
+        } finally {
+            past.forEach { try { it.close() } catch (e: Exception) { } }
+        }
 
         timings.vocoderMs = vocoderMs
         timings.totalMs = nanoMs(tStart)
@@ -610,24 +607,35 @@ class Qwen3Adapter : TtsBackend {
             longs = LongArray(maskLen) { 1L }, shape = longArrayOf(1, maskLen.toLong()),
         )
         pastIn.forEachIndexed { i, tensor -> inputs[pastNames[i]] = tensor }
-        val result = talkerCache!!.run(inputs)
-        // Close only the freshly-created inputs; pastIn tensors stay caller-owned.
-        listOfNotNull(inputs["inputs_embeds"], inputs["position_ids"], inputs["attention_mask"])
-            .forEach { try { it.close() } catch (e: Exception) { } }
-        // Copy logits/hidden out, keep KV tensors.
-        val logits = readFloats(result.get(0) as OnnxTensor)
-        val hidden = readFloats(result.get(1) as OnnxTensor)
-        val present = ArrayList<OnnxTensor>()
-        for (i in 2 until result.size()) {
-            present += result.get(i) as OnnxTensor
+        val createdInputs = listOfNotNull(
+            inputs["inputs_embeds"], inputs["position_ids"], inputs["attention_mask"]
+        )
+        try {
+            val result = talkerCache!!.run(inputs)
+            // Copy logits/hidden out (then close those two tensors), keep KV tensors.
+            val logitsTensor = result.get(0) as OnnxTensor
+            val hiddenTensor = result.get(1) as OnnxTensor
+            val logits = readFloats(logitsTensor)
+            val hidden = readFloats(hiddenTensor)
+            try { logitsTensor.close() } catch (e: Exception) { }
+            try { hiddenTensor.close() } catch (e: Exception) { }
+            val present = ArrayList<OnnxTensor>()
+            for (i in 2 until result.size()) {
+                present += result.get(i) as OnnxTensor
+            }
+            // Intentionally do not close `result`: closing frees present KV tensors.
+            // The OnnxTensor objects themselves are closed by the caller when consumed.
+            return Triple(logits, hidden, present)
+        } finally {
+            // Close only the freshly-created inputs; pastIn tensors stay caller-owned.
+            createdInputs.forEach { try { it.close() } catch (e: Exception) { } }
         }
-        // Intentionally do not close `result`: closing frees present KV tensors.
-        // The OnnxTensor objects themselves are closed by the caller when consumed.
-        return Triple(logits, hidden, present)
     }
 
     companion object {
+        const val TYPE = "qwen3-tts-customvoice-onnx"
         const val SAMPLE_RATE = 24000
         const val DEC_FRAMES = 25
     }
 }
+

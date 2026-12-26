@@ -7,8 +7,8 @@ import java.io.File
 
 class PlannerAndMetricsTest {
     private val corpus = listOf(
-        CorpusItem("zh-short", "Chinese", "Vivian", "short", "你好"),
-        CorpusItem("en-long", "English", "Ryan", "long", "hello world this is long"),
+        CorpusItem("zh-short", "Chinese", "Vivian", TextLength.SHORT, "你好"),
+        CorpusItem("en-long", "English", "Ryan", TextLength.LONG, "hello world this is long"),
     )
 
     private fun pack(name: String, precision: String) = PackInfo(
