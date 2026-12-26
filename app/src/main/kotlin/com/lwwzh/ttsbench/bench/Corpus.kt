@@ -1,7 +1,6 @@
 package com.lwwzh.ttsbench.bench
 
 import org.json.JSONObject
-import java.io.File
 import java.io.InputStream
 
 enum class TextLength { SHORT, LONG }
@@ -22,9 +21,6 @@ object Corpus {
         path: String = "corpus.json",
     ): List<CorpusItem> = open(path).use { parse(it.readBytes().toString(Charsets.UTF_8)) }
 
-    fun loadFromFile(file: File): List<CorpusItem> =
-        parse(file.readText(Charsets.UTF_8))
-
     fun parse(jsonText: String): List<CorpusItem> {
         val root = JSONObject(jsonText)
         val arr = root.getJSONArray("items")
@@ -35,10 +31,13 @@ object Corpus {
                 id = o.getString("id"),
                 language = o.getString("language"),
                 speaker = o.getString("speaker"),
-                length = if (o.optString("length", "").equals("long", ignoreCase = true)) {
-                    TextLength.LONG
-                } else {
-                    TextLength.SHORT
+                length = when (o.optString("length", "").lowercase()) {
+                    "long" -> TextLength.LONG
+                    "short" -> TextLength.SHORT
+                    else -> throw IllegalArgumentException(
+                        "corpus item ${o.optString("id", "?")}: length must be \"short\" or \"long\", " +
+                            "got \"${o.optString("length", "")}\""
+                    )
                 },
                 text = o.getString("text"),
             )

@@ -14,9 +14,8 @@ object ProbeWire {
     const val MSG_RESULT = 13
     const val MSG_ERROR = 14
 
-    object K {
+    object Keys {
         const val PACK_DIR = "packDir"
-        const val PRECISION_DIR = "precisionDir"
         const val THREADS = "threads"
         const val TEXT = "text"
         const val LANGUAGE = "language"

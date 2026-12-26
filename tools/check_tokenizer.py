@@ -5,7 +5,9 @@ library for the JVM BPE parity test (independent source of truth).
   pip install tokenizers
   python tools/check_tokenizer.py --tokenizer models/qwen3cv-int4/upstream/tokenizer.json
 
-Paste the printed vectors into BpeTokenizerTest (bpeMatchesRealQwenTokenizerWhenAvailable).
+Writes tools/tokenizer-vectors.json; the JVM parity test hard-codes the same
+vectors (SamplingAndBpeTest.bpeMatchesRealQwenTokenizerWhenAvailable) - update
+both together when the tokenizer pin changes.
 """
 import argparse
 import json

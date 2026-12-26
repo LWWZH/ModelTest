@@ -35,8 +35,10 @@ import com.lwwzh.ttsbench.bench.TextLength
 import com.lwwzh.ttsbench.bench.Storage
 import com.lwwzh.ttsbench.bench.SuiteKind
 import com.lwwzh.ttsbench.bench.SuitePlanner
+import com.lwwzh.ttsbench.bench.SuiteRequest
 import com.lwwzh.ttsbench.bench.SuiteRunner
 import com.lwwzh.ttsbench.probe.ProbeClient
+import com.lwwzh.ttsbench.tts.Qwen3Adapter
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,7 +81,7 @@ class MainActivity : ComponentActivity() {
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            logLine("importing pack from $uri ...")
+            appendLog("importing pack from $uri ...")
             Thread { importPack(uri) }.start()
         }
     }
@@ -89,7 +91,7 @@ class MainActivity : ComponentActivity() {
         corpus = try {
             Corpus.loadFromAssets({ assets.open(it) })
         } catch (e: Exception) {
-            logLine("corpus load failed: $e")
+            appendLog("corpus load failed: $e")
             emptyList()
         }
         client = ProbeClient(this) { line -> runOnUiThread { appendLog(line) } }
@@ -137,7 +139,7 @@ class MainActivity : ComponentActivity() {
             }
 
         root.addView(tv("TTS Bench", 22f, true))
-        root.addView(tv("Model packs (adb push 到 files/packs/，或 SAF 导入)", 13f, true))
+        root.addView(tv("Model packs（用 tools/push_pack.ps1 推包到 app 内部 files/packs/，勿直接 adb push 到外部目录；或 SAF 导入）", 13f, true))
         packStatusTv = tv("…")
         root.addView(packStatusTv)
         val refreshBtn = btn("刷新 packs") { refreshPacks() }
@@ -156,7 +158,7 @@ class MainActivity : ComponentActivity() {
         runSuiteBtn = btn("运行 Suite") { startSuite() }
         stopBtn = btn("停止") {
             runner?.stopped = true
-            logLine("stop requested (current item will finish/abort at next checkpoint)")
+            appendLog("stop requested (current item will finish/abort at next checkpoint)")
         }.apply { isEnabled = false }
         root.addView(row(runSuiteBtn, stopBtn))
 
@@ -171,10 +173,8 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(freeTextEt)
         root.addView(row(tv("pack（单次/删除用）", 12f), packSpinner))
-        speakerSpinner = spinner(
-            listOf("Vivian", "Serena", "Uncle_Fu", "Ryan", "Aiden", "Eric", "Dylan", "Ono_Anna", "Sohee")
-        )
-        langSpinner = spinner(listOf("Chinese", "English", "Auto"))
+        speakerSpinner = spinner(Qwen3Adapter.DEFAULT_SPEAKERS)
+        langSpinner = spinner(Qwen3Adapter.DEFAULT_LANGUAGES)
         threadsSpinner = spinner(listOf("1", "2", "4", "8")).apply { setSelection(2) }
         root.addView(row(speakerSpinner, langSpinner, threadsSpinner))
         runSingleBtn = btn("单次生成并播放") { startSingle() }
@@ -225,7 +225,7 @@ class MainActivity : ComponentActivity() {
         packsRoot.mkdirs()
         packs = PackStore.scanAll(listOf(packsRoot, File(filesDir, "packs")))
         packStatusTv.text = if (packs.isEmpty()) {
-            "（无 pack）用 tools/push_pack.ps1 推到 ${packsRoot.absolutePath}"
+            "（无 pack）用 tools/push_pack.ps1 推包（经 /data/local/tmp + run-as 复制到内部 files/packs/），然后点刷新"
         } else {
             packs.joinToString("\n") { p ->
                 val m = p.manifest
@@ -239,6 +239,7 @@ class MainActivity : ComponentActivity() {
         }
         val names = packs.map { it.name }
         packSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+        updateSpinnersFromPack(packs.firstOrNull())
         updatePlanInfo()
     }
 
@@ -253,14 +254,43 @@ class MainActivity : ComponentActivity() {
             if (free >= 0) "，剩余 ${Storage.humanBytes(free)}" else ""
     }
 
+    /**
+     * Repopulate the single-run speaker/language spinners from the pack's own
+     * config (adapter capabilities), preserving the current selection when the
+     * same id exists (case-insensitive: config keys are lowercase). Falls back
+     * to the curated Qwen defaults when the pack config is unreadable.
+     */
+    private fun updateSpinnersFromPack(pack: PackInfo?) {
+        if (pack == null || !::speakerSpinner.isInitialized) return
+        try {
+            val caps = Qwen3Adapter.capabilitiesFor(pack.dir)
+            fun reselect(sp: Spinner, items: List<String>) {
+                if (items.isEmpty()) return
+                val cur = sp.selectedItem as? String
+                sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                val idx = items.indexOfFirst { it.equals(cur, ignoreCase = true) }
+                if (idx >= 0) sp.setSelection(idx)
+            }
+            reselect(speakerSpinner, caps.speakers)
+            val languages = caps.languages +
+                if (caps.languages.any { it.equals("auto", true) }) emptyList() else listOf("Auto")
+            reselect(langSpinner, languages)
+        } catch (e: Exception) {
+            // Keep the curated defaults already in the spinners.
+        }
+    }
+
     private fun selectedPack(): PackInfo? {
         val name = packSpinner.selectedItem as? String ?: return packs.firstOrNull()
         return packs.firstOrNull { it.name == name }
     }
 
+    private fun selectedSuiteKind(): SuiteKind =
+        if ((suiteSpinner.selectedItem as? String) == "FULL") SuiteKind.FULL else SuiteKind.QUICK
+
     private fun updatePlanInfo() {
         if (!::planInfoTv.isInitialized) return
-        val kind = if ((suiteSpinner.selectedItem as? String) == "FULL") SuiteKind.FULL else SuiteKind.QUICK
+        val kind = selectedSuiteKind()
         planInfoTv.text = try {
             if (packs.isEmpty() || corpus.isEmpty()) {
                 "（等待 packs/语料）"
@@ -292,14 +322,14 @@ class MainActivity : ComponentActivity() {
     private fun startSuite() {
         if (running) return
         if (packs.isEmpty()) {
-            logLine("没有可用 pack，先 push_pack 或 SAF 导入")
+            appendLog("没有可用 pack，先 push_pack 或 SAF 导入")
             return
         }
-        val kind = if ((suiteSpinner.selectedItem as? String) == "FULL") SuiteKind.FULL else SuiteKind.QUICK
+        val kind = selectedSuiteKind()
         val plan = try {
             SuitePlanner.plan(packs, kind, corpus)
         } catch (e: Exception) {
-            logLine("plan failed: $e")
+            appendLog("plan failed: $e")
             return
         }
         val packBytes = packs.sumOf { it.totalBytes }
@@ -315,15 +345,21 @@ class MainActivity : ComponentActivity() {
         launchSuite(kind, plan)
     }
 
+    private fun newRunner(): SuiteRunner {
+        val r = SuiteRunner(this, client!!) { line -> runOnUiThread { appendLog(line) } }
+        runner = r
+        return r
+    }
+
     private fun launchSuite(kind: SuiteKind, plan: List<PlanItem>) {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val outDir = File(resultsRoot, "${stamp}_${kind.name.lowercase(Locale.US)}")
         outDir.mkdirs()
         beginRun()
-        val r = SuiteRunner(this, client!!) { line -> runOnUiThread { appendLog(line) } }
-        runner = r
-        logLine("suite outDir=${outDir.absolutePath}")
+        val r = newRunner()
+        appendLog("suite outDir=${outDir.absolutePath}")
         r.run(
+            SuiteRequest(
             plan = plan,
             packsByName = packs.associateBy { it.name },
             outDir = outDir,
@@ -340,7 +376,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     lastZip = zip
                     endRun()
-                    logLine("suite done: ${runs.size} measured runs, zip=${zip?.absolutePath}")
+                    appendLog("suite done: ${runs.size} measured runs, zip=${zip?.absolutePath}")
                     if (zip != null) {
                         val wav = File(outDir, "runs").listFiles()?.firstOrNull { it.name.endsWith(".wav") }
                         if (wav != null) lastWav = wav
@@ -349,6 +385,7 @@ class MainActivity : ComponentActivity() {
                     refreshResultsList()
                 }
             },
+            ),
         )
     }
 
@@ -356,12 +393,12 @@ class MainActivity : ComponentActivity() {
         if (running) return
         val pack = selectedPack()
         if (pack == null) {
-            logLine("没有可用 pack")
+            appendLog("没有可用 pack")
             return
         }
         val text = freeTextEt.text.toString().trim()
         if (text.isEmpty()) {
-            logLine("请输入文本")
+            appendLog("请输入文本")
             return
         }
         val threads = (threadsSpinner.selectedItem as? String ?: "4").toInt()
@@ -376,10 +413,10 @@ class MainActivity : ComponentActivity() {
         val wav = File(resultsRoot, "single_${System.currentTimeMillis()}.wav")
         doneRecords.clear()
         beginRun()
-        val r = SuiteRunner(this, client!!) { line -> runOnUiThread { appendLog(line) } }
-        runner = r
-        logLine("single run pack=${pack.name} threads=$threads speaker=${item.speaker} lang=${item.language}")
+        val r = newRunner()
+        appendLog("single run pack=${pack.name} threads=$threads speaker=${item.speaker} lang=${item.language} (exploratory, not a measured suite run)")
         r.run(
+            SuiteRequest(
             plan = listOf(PlanItem(pack.name, threads, item, warmup = false, repeatIndex = 0)),
             packsByName = mapOf(pack.name to pack),
             outDir = null,
@@ -390,14 +427,15 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     endRun()
                     val rec = runs.firstOrNull()
-                    if (rec != null && (rec.status == RunStatus.OK || rec.status == RunStatus.SILENT)) {
+                    if (rec != null && rec.status == RunStatus.OK) {
                         lastWav = wav
                         playFile(wav)
                     } else if (rec != null) {
-                        logLine("single run status=${rec.status} ${rec.error ?: ""}")
+                        appendLog("single run status=${rec.status} ${rec.error ?: ""}")
                     }
                 }
             },
+            ),
         )
     }
 
@@ -437,7 +475,7 @@ class MainActivity : ComponentActivity() {
     private fun playLast() {
         val f = lastWav
         if (f == null || !f.isFile) {
-            logLine("没有可播放的 wav（先跑一次生成）")
+            appendLog("没有可播放的 wav（先跑一次生成）")
             return
         }
         playFile(f)
@@ -451,16 +489,16 @@ class MainActivity : ComponentActivity() {
                 prepare()
                 start()
             }
-            logLine("playing ${f.name}")
+            appendLog("playing ${f.name}")
         } catch (e: Exception) {
-            logLine("play failed: $e")
+            appendLog("play failed: $e")
         }
     }
 
     private fun shareLast() {
         val target = lastZip ?: lastWav
         if (target == null || !target.isFile) {
-            logLine("没有可分享的文件（先跑 suite 生成 zip）")
+            appendLog("没有可分享的文件（先跑 suite 生成 zip）")
             return
         }
         try {
@@ -472,7 +510,7 @@ class MainActivity : ComponentActivity() {
             }
             startActivity(Intent.createChooser(intent, "分享 ${target.name}"))
         } catch (e: Exception) {
-            logLine("share failed: $e")
+            appendLog("share failed: $e")
         }
     }
 
@@ -482,67 +520,61 @@ class MainActivity : ComponentActivity() {
         val md = dir?.let { File(it, "summary.md") }
         val text = if (md != null && md.isFile) md.readText() else null
         if (text.isNullOrEmpty()) {
-            logLine("没有可复制的 summary.md（先跑 suite）")
+            appendLog("没有可复制的 summary.md（先跑 suite）")
             return
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("ttsbench summary", text))
-        logLine("summary.md 已复制到剪贴板")
+        appendLog("summary.md 已复制到剪贴板")
+    }
+
+    private fun confirmDialog(title: String, message: String, action: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("删除") { _, _ -> action() }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun confirmDeleteLastSuite() {
         val zip = lastZip
         if (zip == null || !zip.isFile) {
-            logLine("没有上次套件可删（先跑 suite）")
+            appendLog("没有上次套件可删（先跑 suite）")
             return
         }
         val dir = File(zip.path.removeSuffix(".zip"))
-        AlertDialog.Builder(this)
-            .setTitle("删除上次套件结果")
-            .setMessage("删除 ${dir.name} 目录与 ${zip.name}？")
-            .setPositiveButton("删除") { _, _ ->
-                val okDir = dir.deleteRecursively()
-                val okZip = zip.delete()
-                logLine("删除上次套件: dir=$okDir zip=$okZip")
-                lastZip = null
-                lastWav = null
-                refreshStorage()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        confirmDialog("删除上次套件结果", "删除 ${dir.name} 目录与 ${zip.name}？") {
+            val okDir = dir.deleteRecursively()
+            val okZip = zip.delete()
+            appendLog("删除上次套件: dir=$okDir zip=$okZip")
+            lastZip = null
+            lastWav = null
+            refreshStorage()
+        }
     }
 
     private fun confirmCleanupResults() {
-        AlertDialog.Builder(this)
-            .setTitle("清理全部结果")
-            .setMessage("删除 results/ 下全部运行结果与 zip？（模型包不受影响）")
-            .setPositiveButton("删除") { _, _ ->
-                val n = deleteChildren(resultsRoot)
-                logLine("已清理 results：删除 $n 项")
-                lastZip = null; lastWav = null
-                refreshStorage()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        confirmDialog("清理全部结果", "删除 results/ 下全部运行结果与 zip？（模型包不受影响）") {
+            val n = deleteChildren(resultsRoot)
+            appendLog("已清理 results：删除 $n 项")
+            lastZip = null; lastWav = null
+            refreshStorage()
+        }
     }
 
     private fun confirmDeleteSelectedPack() {
         val pack = selectedPack()
         if (pack == null) {
-            logLine("没有选中 pack")
+            appendLog("没有选中 pack")
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("删除模型包")
-            .setMessage("删除 pack「${pack.name}」（${Storage.humanBytes(pack.totalBytes)}）？此操作不可恢复。")
-            .setPositiveButton("删除") { _, _ ->
-                val ok = pack.dir.deleteRecursively()
-                logLine("删除 pack ${pack.name}: $ok")
-                refreshPacks()
-                refreshStorage()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        confirmDialog("删除模型包", "删除 pack「${pack.name}」（${Storage.humanBytes(pack.totalBytes)}）？此操作不可恢复。") {
+            val ok = pack.dir.deleteRecursively()
+            appendLog("删除 pack ${pack.name}: $ok")
+            refreshPacks()
+            refreshStorage()
+        }
     }
 
     private fun deleteChildren(dir: File): Int {
@@ -562,12 +594,12 @@ class MainActivity : ComponentActivity() {
             dest.mkdirs()
             copyTree(root, dest)
             runOnUiThread {
-                logLine("import done -> ${dest.absolutePath}")
+                appendLog("import done -> ${dest.absolutePath}")
                 refreshPacks()
                 refreshStorage()
             }
         } catch (e: Exception) {
-            runOnUiThread { logLine("import failed: $e") }
+            runOnUiThread { appendLog("import failed: $e") }
         }
     }
 
@@ -599,6 +631,4 @@ class MainActivity : ComponentActivity() {
         logTv.text = if (lines.size > 400) lines.takeLast(400).joinToString("\n") else text
         logTv.post { (logTv.parent as? ScrollView)?.fullScroll(View.FOCUS_DOWN) }
     }
-
-    private fun logLine(line: String) = appendLog(line)
 }

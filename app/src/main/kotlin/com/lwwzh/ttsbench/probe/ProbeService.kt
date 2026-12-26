@@ -13,9 +13,9 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
-import android.os.PowerManager
 import android.os.Process
 import com.lwwzh.ttsbench.bench.AndroidMemSampler
+import com.lwwzh.ttsbench.bench.DeviceStatus
 import com.lwwzh.ttsbench.bench.AudioCheck
 import com.lwwzh.ttsbench.bench.ProcStatus
 import com.lwwzh.ttsbench.bench.WavIo
@@ -34,10 +34,11 @@ import java.io.File
 class ProbeService : Service() {
     private var workerThread: HandlerThread? = null
     private var handler: Handler? = null
-    // Binder threads land here; forward serially onto the worker thread.
-    // MSG_EXIT is handled HERE (not queued behind a possibly hung load/item
-    // on the worker thread) so a stuck probe can always be killed.
-    private val messenger = Messenger(Handler { msg ->
+    // Dedicated control thread: MSG_EXIT is handled HERE (not queued behind a
+    // possibly hung load/item on the worker thread, nor on the main thread)
+    // so a stuck probe can always be killed. LOAD/ITEM forward to the worker.
+    private val controlThread = HandlerThread("probe-control").apply { start() }
+    private val messenger = Messenger(Handler(controlThread.looper) { msg ->
         when (msg.what) {
             ProbeWire.MSG_EXIT -> Process.killProcess(Process.myPid())
             ProbeWire.MSG_LOAD, ProbeWire.MSG_ITEM -> {
@@ -93,17 +94,16 @@ class ProbeService : Service() {
         try { backend?.close() } catch (e: Exception) { }
         sampler.stop()
         workerThread?.quitSafely()
+        controlThread.quitSafely()
         super.onDestroy()
     }
 
     private fun doHandle(msg: Message) {
+        // MSG_EXIT never reaches the worker: the control-thread messenger
+        // above intercepts it and kills the process directly.
         when (msg.what) {
             ProbeWire.MSG_LOAD -> handleLoad(msg)
             ProbeWire.MSG_ITEM -> handleItem(msg)
-            ProbeWire.MSG_EXIT -> {
-                val pid = Process.myPid()
-                handler?.postDelayed({ Process.killProcess(pid) }, 150)
-            }
         }
     }
 
@@ -111,9 +111,8 @@ class ProbeService : Service() {
         val replyTo = msg.replyTo
         val b = msg.data
         try {
-            val packDir = File(b.getString(ProbeWire.K.PACK_DIR)!!)
-            val precisionDir = b.getString(ProbeWire.K.PRECISION_DIR) ?: ""
-            val threads = b.getInt(ProbeWire.K.THREADS, 4)
+            val packDir = File(b.getString(ProbeWire.Keys.PACK_DIR)!!)
+            val threads = b.getInt(ProbeWire.Keys.THREADS, 4)
             val manifest = JSONObject(File(packDir, "manifest.json").readText())
             val type = manifest.getString("type")
             if (!samplerStarted) {
@@ -127,7 +126,7 @@ class ProbeService : Service() {
                 else -> throw IllegalArgumentException("unsupported pack type: $type")
             }
             val result = try {
-                adapter.load(packDir, precisionDir, threads) { line ->
+                adapter.load(packDir, threads) { line ->
                     sendLog(replyTo, line)
                 }
             } catch (t: Throwable) {
@@ -138,12 +137,12 @@ class ProbeService : Service() {
             backend = adapter
             val caps = adapter.capabilities(packDir)
             val out = Bundle().apply {
-                putLong(ProbeWire.K.LOAD_MS, result.loadMs)
-                putString(ProbeWire.K.ORT_VERSION, result.ortVersion)
-                putString(ProbeWire.K.LANGUAGES, caps.languages.joinToString(","))
-                putString(ProbeWire.K.SPEAKERS, caps.speakers.joinToString(","))
-                putString(ProbeWire.K.MODES, caps.modes.joinToString(","))
-                putInt(ProbeWire.K.PID, Process.myPid())
+                putLong(ProbeWire.Keys.LOAD_MS, result.loadMs)
+                putString(ProbeWire.Keys.ORT_VERSION, result.ortVersion)
+                putString(ProbeWire.Keys.LANGUAGES, caps.languages.joinToString(","))
+                putString(ProbeWire.Keys.SPEAKERS, caps.speakers.joinToString(","))
+                putString(ProbeWire.Keys.MODES, caps.modes.joinToString(","))
+                putInt(ProbeWire.Keys.PID, Process.myPid())
             }
             replyTo?.send(Message.obtain(null, ProbeWire.MSG_READY).apply { data = out })
         } catch (t: Throwable) {
@@ -162,22 +161,22 @@ class ProbeService : Service() {
         try {
             val d = GenerationParams() // single source of defaults
             val params = GenerationParams(
-                maxNewTokens = b.getInt(ProbeWire.K.P_MAX_NEW, d.maxNewTokens),
-                doSample = b.getBoolean(ProbeWire.K.P_DO_SAMPLE, d.doSample),
-                topK = b.getInt(ProbeWire.K.P_TOP_K, d.topK),
-                topP = b.getDouble(ProbeWire.K.P_TOP_P, d.topP),
-                temperature = b.getDouble(ProbeWire.K.P_TEMP, d.temperature),
-                repetitionPenalty = b.getDouble(ProbeWire.K.P_REP_PEN, d.repetitionPenalty),
-                subDoSample = b.getBoolean(ProbeWire.K.P_SUB_DO_SAMPLE, d.subDoSample),
-                subTopK = b.getInt(ProbeWire.K.P_SUB_TOP_K, d.subTopK),
-                subTopP = b.getDouble(ProbeWire.K.P_SUB_TOP_P, d.subTopP),
-                subTemperature = b.getDouble(ProbeWire.K.P_SUB_TEMP, d.subTemperature),
-                seed = b.getLong(ProbeWire.K.P_SEED, d.seed),
+                maxNewTokens = b.getInt(ProbeWire.Keys.P_MAX_NEW, d.maxNewTokens),
+                doSample = b.getBoolean(ProbeWire.Keys.P_DO_SAMPLE, d.doSample),
+                topK = b.getInt(ProbeWire.Keys.P_TOP_K, d.topK),
+                topP = b.getDouble(ProbeWire.Keys.P_TOP_P, d.topP),
+                temperature = b.getDouble(ProbeWire.Keys.P_TEMP, d.temperature),
+                repetitionPenalty = b.getDouble(ProbeWire.Keys.P_REP_PEN, d.repetitionPenalty),
+                subDoSample = b.getBoolean(ProbeWire.Keys.P_SUB_DO_SAMPLE, d.subDoSample),
+                subTopK = b.getInt(ProbeWire.Keys.P_SUB_TOP_K, d.subTopK),
+                subTopP = b.getDouble(ProbeWire.Keys.P_SUB_TOP_P, d.subTopP),
+                subTemperature = b.getDouble(ProbeWire.Keys.P_SUB_TEMP, d.subTemperature),
+                seed = b.getLong(ProbeWire.Keys.P_SEED, d.seed),
             )
             val request = SynthRequest(
-                text = b.getString(ProbeWire.K.TEXT) ?: "",
-                language = b.getString(ProbeWire.K.LANGUAGE) ?: "Auto",
-                speaker = b.getString(ProbeWire.K.SPEAKER),
+                text = b.getString(ProbeWire.Keys.TEXT) ?: "",
+                language = b.getString(ProbeWire.Keys.LANGUAGE) ?: "Auto",
+                speaker = b.getString(ProbeWire.Keys.SPEAKER),
                 params = params,
             )
             val wallStartMs = System.currentTimeMillis()
@@ -187,18 +186,18 @@ class ProbeService : Service() {
             sampler.aggregator.reset()
 
             var lastProgress = 0
-            val result = adapter.synthesize(request, onChunk = {}, onProgress = { frames ->
+            val result = adapter.synthesize(request) { frames ->
                 if (frames - lastProgress >= 25) {
                     lastProgress = frames
                     try {
                         replyTo?.send(Message.obtain(null, ProbeWire.MSG_PROGRESS).apply {
-                            data = Bundle().apply { putInt(ProbeWire.K.FRAMES, frames) }
+                            data = Bundle().apply { putInt(ProbeWire.Keys.FRAMES, frames) }
                         })
                     } catch (e: Exception) { }
                 }
-            })
+            }
 
-            val wavPath = b.getString(ProbeWire.K.WAV_PATH)!!
+            val wavPath = b.getString(ProbeWire.Keys.WAV_PATH)!!
             WavIo.writePcm16(File(wavPath), result.samples, result.sampleRate)
             val wallMs = System.currentTimeMillis() - wallStartMs
             val elapsedCpuEnd = try { Process.getElapsedCpuTime() } catch (e: Exception) { -1L }
@@ -208,30 +207,30 @@ class ProbeService : Service() {
             val statusText = ProcStatus.readSelfStatus()
             val out = Bundle().apply {
                 val t = result.timings
-                putInt(ProbeWire.K.FRAMES, result.frames)
-                putInt(ProbeWire.K.SAMPLE_RATE, result.sampleRate)
-                putLong(ProbeWire.K.FRONTEND_MS, t.frontendMs)
-                putLong(ProbeWire.K.PREFILL_MS, t.prefillMs)
-                putLong(ProbeWire.K.DECODE_MS, t.decodeMs)
-                putLong(ProbeWire.K.VOCODER_MS, t.vocoderMs)
-                putLong(ProbeWire.K.TOTAL_MS, t.totalMs)
-                putLong(ProbeWire.K.FIRST_FRAME_MS, t.firstFrameMs ?: -1L)
-                putLong(ProbeWire.K.FIRST_CHUNK_MS, t.firstChunkMs ?: -1L)
-                putDouble(ProbeWire.K.PSS_BEFORE, pssBefore)
-                putDouble(ProbeWire.K.PSS_AFTER, AndroidMemSampler.pssMb(this@ProbeService))
-                putDouble(ProbeWire.K.VM_HWM, ProcStatus.vmHwmMb(statusText))
-                putDouble(ProbeWire.K.VM_RSS, ProcStatus.vmRssMb(statusText))
-                putDouble(ProbeWire.K.NATIVE_PEAK, sampler.aggregator.nativePeakMb())
-                putDouble(ProbeWire.K.JAVA_PEAK, sampler.aggregator.javaPeakMb())
-                putDouble(ProbeWire.K.CPU_PERCENT, cpuPercent)
-                putInt(ProbeWire.K.THERMAL_BEFORE, thermalBefore)
-                putInt(ProbeWire.K.THERMAL_AFTER, thermalStatus())
-                putDouble(ProbeWire.K.RMS, AudioCheck.rms(result.samples))
-                putDouble(ProbeWire.K.PEAK, AudioCheck.peakAbs(result.samples).toDouble())
-                putBoolean(ProbeWire.K.CLIPPED, AudioCheck.isClipped(result.samples))
-                putBoolean(ProbeWire.K.SILENT, AudioCheck.isSilent(result.samples))
+                putInt(ProbeWire.Keys.FRAMES, result.frames)
+                putInt(ProbeWire.Keys.SAMPLE_RATE, result.sampleRate)
+                putLong(ProbeWire.Keys.FRONTEND_MS, t.frontendMs)
+                putLong(ProbeWire.Keys.PREFILL_MS, t.prefillMs)
+                putLong(ProbeWire.Keys.DECODE_MS, t.decodeMs)
+                putLong(ProbeWire.Keys.VOCODER_MS, t.vocoderMs)
+                putLong(ProbeWire.Keys.TOTAL_MS, t.totalMs)
+                putLong(ProbeWire.Keys.FIRST_FRAME_MS, t.firstFrameMs ?: -1L)
+                putLong(ProbeWire.Keys.FIRST_CHUNK_MS, t.firstChunkMs ?: -1L)
+                putDouble(ProbeWire.Keys.PSS_BEFORE, pssBefore)
+                putDouble(ProbeWire.Keys.PSS_AFTER, AndroidMemSampler.pssMb(this@ProbeService))
+                putDouble(ProbeWire.Keys.VM_HWM, ProcStatus.vmHwmMb(statusText))
+                putDouble(ProbeWire.Keys.VM_RSS, ProcStatus.vmRssMb(statusText))
+                putDouble(ProbeWire.Keys.NATIVE_PEAK, sampler.aggregator.nativePeakMb())
+                putDouble(ProbeWire.Keys.JAVA_PEAK, sampler.aggregator.javaPeakMb())
+                putDouble(ProbeWire.Keys.CPU_PERCENT, cpuPercent)
+                putInt(ProbeWire.Keys.THERMAL_BEFORE, thermalBefore)
+                putInt(ProbeWire.Keys.THERMAL_AFTER, thermalStatus())
+                putDouble(ProbeWire.Keys.RMS, AudioCheck.rms(result.samples))
+                putDouble(ProbeWire.Keys.PEAK, AudioCheck.peakAbs(result.samples).toDouble())
+                putBoolean(ProbeWire.Keys.CLIPPED, AudioCheck.isClipped(result.samples))
+                putBoolean(ProbeWire.Keys.SILENT, AudioCheck.isSilent(result.samples))
                 putDouble(
-                    ProbeWire.K.DURATION_S,
+                    ProbeWire.Keys.DURATION_S,
                     if (result.sampleRate > 0) result.samples.size.toDouble() / result.sampleRate else 0.0,
                 )
             }
@@ -241,21 +240,12 @@ class ProbeService : Service() {
         }
     }
 
-    private fun thermalStatus(): Int = try {
-        if (Build.VERSION.SDK_INT >= 29) {
-            val pm = getSystemService(PowerManager::class.java)
-            pm?.currentThermalStatus ?: -1
-        } else {
-            -1
-        }
-    } catch (e: Exception) {
-        -1
-    }
+    private fun thermalStatus(): Int = DeviceStatus.thermalStatus(this)
 
     private fun sendLog(replyTo: Messenger?, line: String) {
         try {
             replyTo?.send(Message.obtain(null, ProbeWire.MSG_LOG).apply {
-                data = Bundle().apply { putString(ProbeWire.K.MESSAGE, line) }
+                data = Bundle().apply { putString(ProbeWire.Keys.MESSAGE, line) }
             })
         } catch (e: Exception) { }
     }
@@ -269,8 +259,8 @@ class ProbeService : Service() {
         try {
             replyTo?.send(Message.obtain(null, ProbeWire.MSG_ERROR).apply {
                 data = Bundle().apply {
-                    putString(ProbeWire.K.STAGE, stage)
-                    putString(ProbeWire.K.MESSAGE, trace.take(4000))
+                    putString(ProbeWire.Keys.STAGE, stage)
+                    putString(ProbeWire.Keys.MESSAGE, trace.take(4000))
                 }
             })
         } catch (e: Exception) { }

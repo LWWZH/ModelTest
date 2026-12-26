@@ -25,8 +25,7 @@ class BpeTokenizer(
     // UNICODE_CHARACTER_CLASS compile flag (caught by on-device smoke).
     // ICU character classes are Unicode-aware by default; on desktop JVM
     // \p{...} classes are Unicode too, only \s differs for exotic spaces.
-    private val regexPattern: java.util.regex.Pattern =
-        java.util.regex.Pattern.compile(pattern)
+    private val regexPattern: java.util.regex.Pattern = compilePattern(pattern)
 
     fun encode(text: String): IntArray {
         val out = ArrayList<Int>()
@@ -101,6 +100,24 @@ class BpeTokenizer(
     }
 
     companion object {
+        /**
+         * Compile [pattern], falling back to the ICU-safe default when the
+         * pack-declared pattern uses constructs Android ICU rejects (e.g.
+         * (?U)). Never throws PatternSyntaxException into load().
+         */
+        fun compilePattern(pattern: String): java.util.regex.Pattern {
+            try {
+                return java.util.regex.Pattern.compile(pattern)
+            } catch (e: java.util.regex.PatternSyntaxException) {
+                val sanitized = pattern.replace("(?U)", "").replace("(?u)", "")
+                try {
+                    return java.util.regex.Pattern.compile(sanitized)
+                } catch (e2: java.util.regex.PatternSyntaxException) {
+                    return java.util.regex.Pattern.compile(DEFAULT_PATTERN)
+                }
+            }
+        }
+
         /**
          * Qwen2 ByteLevel Split pattern exactly as serialized by transformers
          * (verified against tools/tokenizer-vectors.json). Note `\p{N}` is a

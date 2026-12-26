@@ -38,7 +38,6 @@ data class SynthRequest(
     val text: String,
     val language: String = "Auto",
     val speaker: String? = null,
-    val instruct: String? = null,
     val params: GenerationParams = GenerationParams(),
 )
 
@@ -59,15 +58,7 @@ data class Capabilities(
     val languages: List<String>,
     val speakers: List<String>,
     val modes: List<String>,
-) {
-    fun toJson(): org.json.JSONObject = org.json.JSONObject()
-        .put("languages", org.json.JSONArray(languages))
-        .put("speakers", org.json.JSONArray(speakers))
-        .put("modes", org.json.JSONArray(modes))
-}
-
-/** A chunk of decoded audio emitted during synthesis (streaming implementations). */
-data class AudioChunk(val samples: FloatArray, val sampleRate: Int)
+)
 
 data class SynthResult(
     val samples: FloatArray,
@@ -87,17 +78,19 @@ interface TtsBackend {
 
     fun capabilities(packDir: File): Capabilities
 
-    /** Load sessions for [precisionDir] inside [packDir]; [threads] = ORT intra-op threads. */
-    fun load(packDir: File, precisionDir: String, threads: Int, log: (String) -> Unit): LoadResult
+    /**
+     * Load sessions for the pack's single precision directory ([packDir]/graphs;
+     * make_pack.py emits one pack per precision). [threads] = ORT intra-op threads.
+     */
+    fun load(packDir: File, threads: Int, log: (String) -> Unit): LoadResult
 
     /**
      * Full on-device pipeline: tokenize -> prompt assembly -> AR/flow decode ->
-     * vocoder. [onChunk] receives each decoded audio chunk as it becomes
-     * available (implementations without streaming emit one final chunk).
+     * vocoder. [onProgress] reports frames generated so far; the result timings
+     * carry first-frame/first-chunk latencies measured inside the adapter.
      */
     fun synthesize(
         request: SynthRequest,
-        onChunk: (AudioChunk) -> Unit,
         onProgress: (framesDone: Int) -> Unit,
     ): SynthResult
 

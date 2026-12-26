@@ -52,14 +52,17 @@ class ProbeClient(
     private var itemTimeout: Runnable? = null
 
     private val deathRecipient = IBinder.DeathRecipient {
-        mainHandler.post {
-            val loadCb = pendingLoad
-            val itemCb = pendingItem
-            clearPending()
-            cleanupConnection()
-            itemCb?.invoke(Result.failure(ItemError.Died("probe process died during item")))
-            loadCb?.invoke(Result.failure(LoadError.Died("probe process died during load")))
-        }
+        mainHandler.post { failPending("probe process died") }
+    }
+
+    /** Fail both pending callbacks (if any) with Died and tear down the connection. */
+    private fun failPending(detail: String) {
+        val loadCb = pendingLoad
+        val itemCb = pendingItem
+        clearPending()
+        cleanupConnection()
+        itemCb?.invoke(Result.failure(ItemError.Died("$detail during item")))
+        loadCb?.invoke(Result.failure(LoadError.Died("$detail during load")))
     }
 
     private val connection = object : ServiceConnection {
@@ -74,12 +77,7 @@ class ProbeClient(
 
         override fun onServiceDisconnected(name: ComponentName?) {
             // System-driven disconnect (crash covered by death recipient too).
-            val loadCb = pendingLoad
-            val itemCb = pendingItem
-            clearPending()
-            cleanupConnection()
-            itemCb?.invoke(Result.failure(ItemError.Died("probe service disconnected")))
-            loadCb?.invoke(Result.failure(LoadError.Died("probe service disconnected")))
+            failPending("probe service disconnected")
         }
     }
 
@@ -88,7 +86,6 @@ class ProbeClient(
 
     fun startVariant(
         packDir: File,
-        precisionDir: String,
         threads: Int,
         timeoutMs: Long = 240_000,
         cb: (Result<LoadOutcome>) -> Unit,
@@ -96,9 +93,8 @@ class ProbeClient(
         check(pendingLoad == null && pendingItem == null) { "probe busy" }
         pendingLoad = cb
         pendingLoadRequest = Bundle().apply {
-            putString(ProbeWire.K.PACK_DIR, packDir.absolutePath)
-            putString(ProbeWire.K.PRECISION_DIR, precisionDir)
-            putInt(ProbeWire.K.THREADS, threads)
+            putString(ProbeWire.Keys.PACK_DIR, packDir.absolutePath)
+            putInt(ProbeWire.Keys.THREADS, threads)
         }
         loadTimeout = Runnable {
             val c = pendingLoad
@@ -157,21 +153,21 @@ class ProbeClient(
         }
         mainHandler.postDelayed(itemTimeout!!, timeoutMs)
         val b = Bundle().apply {
-            putString(ProbeWire.K.TEXT, text)
-            putString(ProbeWire.K.LANGUAGE, language)
-            putString(ProbeWire.K.SPEAKER, speaker)
-            putString(ProbeWire.K.WAV_PATH, wavFile.absolutePath)
-            putInt(ProbeWire.K.P_MAX_NEW, params.maxNewTokens)
-            putBoolean(ProbeWire.K.P_DO_SAMPLE, params.doSample)
-            putInt(ProbeWire.K.P_TOP_K, params.topK)
-            putDouble(ProbeWire.K.P_TOP_P, params.topP)
-            putDouble(ProbeWire.K.P_TEMP, params.temperature)
-            putDouble(ProbeWire.K.P_REP_PEN, params.repetitionPenalty)
-            putBoolean(ProbeWire.K.P_SUB_DO_SAMPLE, params.subDoSample)
-            putInt(ProbeWire.K.P_SUB_TOP_K, params.subTopK)
-            putDouble(ProbeWire.K.P_SUB_TOP_P, params.subTopP)
-            putDouble(ProbeWire.K.P_SUB_TEMP, params.subTemperature)
-            putLong(ProbeWire.K.P_SEED, params.seed)
+            putString(ProbeWire.Keys.TEXT, text)
+            putString(ProbeWire.Keys.LANGUAGE, language)
+            putString(ProbeWire.Keys.SPEAKER, speaker)
+            putString(ProbeWire.Keys.WAV_PATH, wavFile.absolutePath)
+            putInt(ProbeWire.Keys.P_MAX_NEW, params.maxNewTokens)
+            putBoolean(ProbeWire.Keys.P_DO_SAMPLE, params.doSample)
+            putInt(ProbeWire.Keys.P_TOP_K, params.topK)
+            putDouble(ProbeWire.Keys.P_TOP_P, params.topP)
+            putDouble(ProbeWire.Keys.P_TEMP, params.temperature)
+            putDouble(ProbeWire.Keys.P_REP_PEN, params.repetitionPenalty)
+            putBoolean(ProbeWire.Keys.P_SUB_DO_SAMPLE, params.subDoSample)
+            putInt(ProbeWire.Keys.P_SUB_TOP_K, params.subTopK)
+            putDouble(ProbeWire.Keys.P_SUB_TOP_P, params.subTopP)
+            putDouble(ProbeWire.Keys.P_SUB_TEMP, params.subTemperature)
+            putLong(ProbeWire.Keys.P_SEED, params.seed)
         }
         try {
             m.send(Message.obtain(null, ProbeWire.MSG_ITEM).apply {
@@ -212,7 +208,7 @@ class ProbeClient(
             } catch (e: Exception) { }
         } else {
             // pid unknown (load never became ready): MSG_EXIT is handled on the
-            // service's binder thread and kills the process immediately, plus
+            // service's dedicated control thread and kills the process immediately, plus
             // stopService tears down the (also startService'd) service.
             try {
                 messenger?.send(Message.obtain(null, ProbeWire.MSG_EXIT))
@@ -237,7 +233,7 @@ class ProbeClient(
     private fun handleReply(msg: Message) {
         val b = msg.data ?: Bundle()
         when (msg.what) {
-            ProbeWire.MSG_LOG -> log(b.getString(ProbeWire.K.MESSAGE) ?: "")
+            ProbeWire.MSG_LOG -> log(b.getString(ProbeWire.Keys.MESSAGE) ?: "")
             ProbeWire.MSG_READY -> {
                 loadTimeout?.let { mainHandler.removeCallbacks(it) }
                 loadTimeout = null
@@ -245,17 +241,17 @@ class ProbeClient(
                 pendingLoad = null
                 pendingLoadRequest = null
                 val outcome = LoadOutcome(
-                    loadMs = b.getLong(ProbeWire.K.LOAD_MS),
-                    ortVersion = b.getString(ProbeWire.K.ORT_VERSION) ?: "unknown",
-                    languages = splitOrEmpty(b.getString(ProbeWire.K.LANGUAGES)),
-                    speakers = splitOrEmpty(b.getString(ProbeWire.K.SPEAKERS)),
-                    modes = splitOrEmpty(b.getString(ProbeWire.K.MODES)),
-                    pid = b.getInt(ProbeWire.K.PID),
+                    loadMs = b.getLong(ProbeWire.Keys.LOAD_MS),
+                    ortVersion = b.getString(ProbeWire.Keys.ORT_VERSION) ?: "unknown",
+                    languages = splitOrEmpty(b.getString(ProbeWire.Keys.LANGUAGES)),
+                    speakers = splitOrEmpty(b.getString(ProbeWire.Keys.SPEAKERS)),
+                    modes = splitOrEmpty(b.getString(ProbeWire.Keys.MODES)),
+                    pid = b.getInt(ProbeWire.Keys.PID),
                 )
                 probePid = outcome.pid
                 cb?.invoke(Result.success(outcome))
             }
-            ProbeWire.MSG_PROGRESS -> pendingProgress?.invoke(b.getInt(ProbeWire.K.FRAMES))
+            ProbeWire.MSG_PROGRESS -> pendingProgress?.invoke(b.getInt(ProbeWire.Keys.FRAMES))
             ProbeWire.MSG_RESULT -> {
                 itemTimeout?.let { mainHandler.removeCallbacks(it) }
                 itemTimeout = null
@@ -265,8 +261,8 @@ class ProbeClient(
                 cb?.invoke(Result.success(parseItemOutcome(b)))
             }
             ProbeWire.MSG_ERROR -> {
-                val stage = b.getString(ProbeWire.K.STAGE) ?: ""
-                val message = b.getString(ProbeWire.K.MESSAGE) ?: ""
+                val stage = b.getString(ProbeWire.Keys.STAGE) ?: ""
+                val message = b.getString(ProbeWire.Keys.MESSAGE) ?: ""
                 val loadCb = pendingLoad
                 val itemCb = pendingItem
                 clearPending()
@@ -280,29 +276,29 @@ class ProbeClient(
     }
 
     private fun parseItemOutcome(b: Bundle): ItemOutcome = ItemOutcome(
-        frames = b.getInt(ProbeWire.K.FRAMES),
-        sampleRate = b.getInt(ProbeWire.K.SAMPLE_RATE),
-        frontendMs = b.getLong(ProbeWire.K.FRONTEND_MS),
-        prefillMs = b.getLong(ProbeWire.K.PREFILL_MS),
-        decodeMs = b.getLong(ProbeWire.K.DECODE_MS),
-        vocoderMs = b.getLong(ProbeWire.K.VOCODER_MS),
-        totalMs = b.getLong(ProbeWire.K.TOTAL_MS),
-        firstFrameMs = b.getLong(ProbeWire.K.FIRST_FRAME_MS, -1),
-        firstChunkMs = b.getLong(ProbeWire.K.FIRST_CHUNK_MS, -1),
-        pssBeforeMb = b.getDouble(ProbeWire.K.PSS_BEFORE, -1.0),
-        pssAfterMb = b.getDouble(ProbeWire.K.PSS_AFTER, -1.0),
-        vmHwmMb = b.getDouble(ProbeWire.K.VM_HWM, -1.0),
-        vmRssMb = b.getDouble(ProbeWire.K.VM_RSS, -1.0),
-        nativePeakMb = b.getDouble(ProbeWire.K.NATIVE_PEAK, -1.0),
-        javaPeakMb = b.getDouble(ProbeWire.K.JAVA_PEAK, -1.0),
-        cpuPercent = b.getDouble(ProbeWire.K.CPU_PERCENT, -1.0),
-        thermalBefore = b.getInt(ProbeWire.K.THERMAL_BEFORE, -1),
-        thermalAfter = b.getInt(ProbeWire.K.THERMAL_AFTER, -1),
-        rms = b.getDouble(ProbeWire.K.RMS, -1.0),
-        peakAbs = b.getDouble(ProbeWire.K.PEAK, -1.0),
-        clipped = b.getBoolean(ProbeWire.K.CLIPPED),
-        silent = b.getBoolean(ProbeWire.K.SILENT),
-        durationS = b.getDouble(ProbeWire.K.DURATION_S, 0.0),
+        frames = b.getInt(ProbeWire.Keys.FRAMES),
+        sampleRate = b.getInt(ProbeWire.Keys.SAMPLE_RATE),
+        frontendMs = b.getLong(ProbeWire.Keys.FRONTEND_MS),
+        prefillMs = b.getLong(ProbeWire.Keys.PREFILL_MS),
+        decodeMs = b.getLong(ProbeWire.Keys.DECODE_MS),
+        vocoderMs = b.getLong(ProbeWire.Keys.VOCODER_MS),
+        totalMs = b.getLong(ProbeWire.Keys.TOTAL_MS),
+        firstFrameMs = b.getLong(ProbeWire.Keys.FIRST_FRAME_MS, -1),
+        firstChunkMs = b.getLong(ProbeWire.Keys.FIRST_CHUNK_MS, -1),
+        pssBeforeMb = b.getDouble(ProbeWire.Keys.PSS_BEFORE, -1.0),
+        pssAfterMb = b.getDouble(ProbeWire.Keys.PSS_AFTER, -1.0),
+        vmHwmMb = b.getDouble(ProbeWire.Keys.VM_HWM, -1.0),
+        vmRssMb = b.getDouble(ProbeWire.Keys.VM_RSS, -1.0),
+        nativePeakMb = b.getDouble(ProbeWire.Keys.NATIVE_PEAK, -1.0),
+        javaPeakMb = b.getDouble(ProbeWire.Keys.JAVA_PEAK, -1.0),
+        cpuPercent = b.getDouble(ProbeWire.Keys.CPU_PERCENT, -1.0),
+        thermalBefore = b.getInt(ProbeWire.Keys.THERMAL_BEFORE, -1),
+        thermalAfter = b.getInt(ProbeWire.Keys.THERMAL_AFTER, -1),
+        rms = b.getDouble(ProbeWire.Keys.RMS, -1.0),
+        peakAbs = b.getDouble(ProbeWire.Keys.PEAK, -1.0),
+        clipped = b.getBoolean(ProbeWire.Keys.CLIPPED),
+        silent = b.getBoolean(ProbeWire.Keys.SILENT),
+        durationS = b.getDouble(ProbeWire.Keys.DURATION_S, 0.0),
     )
 
     private fun splitOrEmpty(s: String?): List<String> =

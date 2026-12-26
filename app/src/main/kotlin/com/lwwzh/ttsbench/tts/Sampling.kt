@@ -1,7 +1,6 @@
 package com.lwwzh.ttsbench.tts
 
 import kotlin.math.exp
-import kotlin.math.ln
 import kotlin.math.max
 import kotlin.random.Random
 
@@ -103,14 +102,5 @@ object Sampling {
             if (r <= 0.0) return i
         }
         return bestIdx
-    }
-
-    /** log-softmax helper kept for parity checks / debugging (not hot path). */
-    fun logSoftmaxMax(logits: DoubleArray): Double {
-        var m = Double.NEGATIVE_INFINITY
-        for (v in logits) if (v > m) m = v
-        var s = 0.0
-        for (v in logits) s += exp(v - m)
-        return m + ln(s)
     }
 }

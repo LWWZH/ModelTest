@@ -28,7 +28,8 @@ object SuitePlanner {
     const val QUICK_THREADS = 4
 
     /**
-     * QUICK: the int4 pack if present (else first pack), threads=4.
+     * QUICK: the int4 pack, threads=4 (headline is INT4-by-definition; never
+     * silently substitute another precision). Fails if no INT4 pack installed.
      * FULL: every pack x threads {1,2,4,8}.
      * Order: pack -> threads -> warmup(first corpus item only) -> measured runs.
      */
@@ -38,7 +39,13 @@ object SuitePlanner {
         val threadsByPack: (PackInfo) -> List<Int>
         when (kind) {
             SuiteKind.QUICK -> {
-                selected = listOf(packs.firstOrNull { it.isInt4 } ?: packs.first())
+                selected = listOf(
+                    packs.firstOrNull { it.isInt4 }
+                        ?: throw IllegalArgumentException(
+                            "QUICK requires an INT4 pack (headline = INT4, threads=4); " +
+                                "installed: ${packs.joinToString { it.precisionDir }}"
+                        )
+                )
                 threadsByPack = { listOf(QUICK_THREADS) }
             }
             SuiteKind.FULL -> {

@@ -25,6 +25,22 @@ import java.util.zip.ZipOutputStream
 data class BatteryState(val percent: Int, val plugged: Boolean)
 
 /**
+ * One suite (or single-run) execution request. Bundles the parameters that
+ * used to travel as a 10-argument run() signature.
+ */
+data class SuiteRequest(
+    val plan: List<PlanItem>,
+    val packsByName: Map<String, PackInfo>,
+    val outDir: File?, // null = single-run mode (wav path comes from singleWav)
+    val singleWav: File? = null,
+    val suiteKind: SuiteKind = SuiteKind.SINGLE,
+    val notes: List<String> = emptyList(),
+    val onProgress: (label: String, frames: Int) -> Unit = { _, _ -> },
+    val onItem: (RunRecord) -> Unit = {},
+    val onDone: (runs: List<RunRecord>, zip: File?) -> Unit,
+)
+
+/**
  * Sequential suite executor: groups the plan by (pack, threads), loads each
  * group in a fresh probe process (with a warmup item first, also after a
  * mid-group restart), runs warmup+repeats, records failures without
@@ -53,17 +69,7 @@ class SuiteRunner(
         log(s)
     }
 
-    fun run(
-        plan: List<PlanItem>,
-        packsByName: Map<String, PackInfo>,
-        outDir: File?, // null = single-run mode (wav path comes from singleWav)
-        singleWav: File? = null,
-        suiteKind: SuiteKind = SuiteKind.SINGLE,
-        notes: List<String> = emptyList(),
-        onProgress: (label: String, frames: Int) -> Unit = { _, _ -> },
-        onItem: (RunRecord) -> Unit = {},
-        onDone: (runs: List<RunRecord>, zip: File?) -> Unit,
-    ) {
+    fun run(request: SuiteRequest) {
         if (active) {
             logLine("suite already running - ignored")
             return
@@ -74,19 +80,35 @@ class SuiteRunner(
         logLines.clear()
         verifiedPacks.clear()
         startedAtIso = isoNow()
-        singleMode = outDir == null
-        this.plan = plan
-        this.packsByName = packsByName
-        this.outDir = outDir
-        this.singleWavFile = singleWav
-        this.suiteKind = suiteKind
-        this.notes = notes
-        this.onProgress = onProgress
-        this.onItem = onItem
-        this.onDone = onDone
-        groups = plan.groupBy { it.packName to it.threads }.entries.map { it.value }
+        singleMode = request.outDir == null
+        this.plan = request.plan
+        this.packsByName = request.packsByName
+        this.outDir = request.outDir
+        this.singleWavFile = request.singleWav
+        this.suiteKind = request.suiteKind
+        this.notes = request.notes
+        this.onProgress = request.onProgress
+        this.onItem = request.onItem
+        this.onDone = request.onDone
+        groups = request.plan.groupBy { it.packName to it.threads }.entries.map { it.value }
         acquireWakeLock()
-        logLine("suite $suiteKind: ${plan.size} plan items (${SuitePlanner.measuredCount(plan)} measured)")
+        logLine("suite $suiteKind: ${request.plan.size} plan items (${SuitePlanner.measuredCount(request.plan)} measured)")
+        val batteryAtStart = batteryState(context)
+        if (!batteryAtStart.plugged) {
+            logLine(
+                "WARNING: device unplugged (${batteryAtStart.percent}%) - protocol requires " +
+                    "plugged-in running; plugged state is recorded per run in report.json " +
+                    "(the <20% unplugged guard below still aborts remaining work)"
+            )
+        }
+        if (suiteKind == SuiteKind.FULL &&
+            request.packsByName.values.none { !it.isInt4 }
+        ) {
+            logLine(
+                "WARNING: FULL appendix has no FP16 pack installed - the scan will cover " +
+                    "INT4 x threads only. Build one with: python tools/make_pack.py --precision cpu_fp16"
+            )
+        }
         nextGroup(0)
     }
 
@@ -110,6 +132,9 @@ class SuiteRunner(
         }
         val group = groups[index]
         val first = group.first()
+        // Never stamp a previous variant's load time/mode onto this group's records.
+        currentLoadMs = -1
+        currentMode = "unknown"
         val pack = packsByName[first.packName]
         if (pack == null) {
             logLine("unknown pack ${first.packName} - skipping group")
@@ -141,7 +166,7 @@ class SuiteRunner(
         val first = group.first()
         val pack = packsByName[first.packName]!!
         logLine("loading ${pack.name} (${pack.precisionDir}) threads=${first.threads} in probe...")
-        client.startVariant(pack.dir, pack.precisionDir, first.threads) { res ->
+        client.startVariant(pack.dir, first.threads) { res ->
             res.onSuccess { load ->
                 ortVersion = load.ortVersion
                 currentLoadMs = load.loadMs
@@ -154,8 +179,9 @@ class SuiteRunner(
             }
             res.onFailure { e ->
                 val desc = describeLoadError(e)
-                logLine("probe load FAILED ($desc)")
-                failRemaining(work, RunStatus.FAIL, "probe load failed: $desc")
+                val status = loadFailureStatus(e)
+                logLine("probe load FAILED ($desc) -> recording remaining items as $status")
+                failRemaining(work, status, "probe load failed: $desc")
                 client.shutdown { nextGroup(index + 1) }
             }
         }
@@ -221,6 +247,8 @@ class SuiteRunner(
                         sampleRate = outcome.sampleRate
                         batteryBeforePct = batteryBefore.percent
                         batteryAfterPct = batteryAfter.percent
+                        pluggedBefore = batteryBefore.plugged
+                        pluggedAfter = batteryAfter.plugged
                         thermalBefore = outcome.thermalBefore
                         thermalAfter = outcome.thermalAfter
                         cpuPercent = outcome.cpuPercent
@@ -263,6 +291,8 @@ class SuiteRunner(
                         error = desc.take(1000)
                         batteryBeforePct = batteryBefore.percent
                         batteryAfterPct = batteryAfter.percent
+                        pluggedBefore = batteryBefore.plugged
+                        pluggedAfter = batteryAfter.plugged
                         timings.loadMs = currentLoadMs
                     }
                     records += record
@@ -350,23 +380,33 @@ class SuiteRunner(
         for (item in items) {
             if (item.warmup) continue
             val pack = packsByName[item.packName]
-            val record = RunRecord(
-                packName = item.packName,
-                packType = pack?.type ?: "unknown",
-                precisionDir = pack?.precisionDir ?: "",
-                corpusId = item.corpusItem.id,
-                text = item.corpusItem.text,
-                language = item.corpusItem.language,
-                speaker = item.corpusItem.speaker,
-                threads = item.threads,
-                repeatIndex = item.repeatIndex,
-                params = GenerationParams(),
-                mode = currentMode,
-                status = status,
-                error = error,
-                batteryBeforePct = batteryState(context).percent,
-                batteryAfterPct = batteryState(context).percent,
-            ).apply { timings.loadMs = currentLoadMs }
+            val battery = batteryState(context)
+            val record = if (pack != null) {
+                baseRecord(item, pack)
+            } else {
+                RunRecord(
+                    packName = item.packName,
+                    packType = "unknown",
+                    precisionDir = "",
+                    corpusId = item.corpusItem.id,
+                    text = item.corpusItem.text,
+                    language = item.corpusItem.language,
+                    speaker = item.corpusItem.speaker,
+                    threads = item.threads,
+                    repeatIndex = item.repeatIndex,
+                    params = GenerationParams(),
+                    mode = currentMode,
+                )
+            }
+            record.apply {
+                this.status = status
+                this.error = error
+                batteryBeforePct = battery.percent
+                batteryAfterPct = battery.percent
+                pluggedBefore = battery.plugged
+                pluggedAfter = battery.plugged
+                timings.loadMs = currentLoadMs
+            }
             records += record
             onItem(record)
             logLine(ReportWriter.resultLine(record))
@@ -422,6 +462,7 @@ class SuiteRunner(
                     appendLine("soc=${device.soc}")
                     appendLine("cpus=${device.cpus}")
                     appendLine("totalRamMb=${device.totalRamMb}")
+                    appendLine("deviceTier=${device.deviceTier}")
                     appendLine("android=${device.androidRelease} sdk=${device.sdkInt}")
                     appendLine("abis=${device.abis.joinToString(",")}")
                     appendLine("ort=${device.ortVersion}")
@@ -441,6 +482,13 @@ class SuiteRunner(
                 done(runsCopy, zipFile)
             }
         }, "report-write").start()
+    }
+
+    /** Load-phase failures keep their cause in the status (not flat FAIL). */
+    private fun loadFailureStatus(e: Throwable): RunStatus = when (e) {
+        is LoadError.Died -> RunStatus.CRASH
+        is LoadError.Timeout -> RunStatus.TIMEOUT
+        else -> RunStatus.FAIL
     }
 
     private fun describeLoadError(e: Throwable): String = when (e) {
@@ -463,7 +511,8 @@ class SuiteRunner(
         try {
             val pm = context.getSystemService(PowerManager::class.java)
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ttsbench:suite")
-            wakeLock?.acquire(6 * 60 * 60 * 1000L)
+            // Untimed: released in finish(); a fixed timeout could lapse mid-FULL-scan.
+            wakeLock?.acquire()
         } catch (e: Exception) {
             logLine("WakeLock acquire failed: $e")
         }
@@ -501,16 +550,7 @@ class SuiteRunner(
         }
 
         /** PowerManager thermal status (THERMAL_STATUS_SEVERE=3), API29+; -1 below. */
-        fun thermalStatus(context: Context): Int {
-            return try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    val pm = context.getSystemService(PowerManager::class.java)
-                    pm?.currentThermalStatus ?: -1
-                } else -1
-            } catch (e: Exception) {
-                -1
-            }
-        }
+        fun thermalStatus(context: Context): Int = DeviceStatus.thermalStatus(context)
 
         fun deviceInfo(context: Context, ortVersion: String): DeviceInfo {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager

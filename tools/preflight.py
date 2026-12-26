@@ -38,6 +38,14 @@ def main() -> int:
 
     pack = Path(args.pack)
     manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+    # Parity gate: fail before generating if the pack's upstream generation
+    # defaults drift from the frozen Android GenerationParams defaults.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from make_pack import check_generation_defaults
+    drift = check_generation_defaults(pack)
+    if drift is not None:
+        print(f"generation-default parity check failed: {drift}", file=sys.stderr)
+        return 1
     Pipeline, SR = load_pipeline_cls(pack / "reference" / "inference.py")
     corpus = json.loads(Path(args.corpus).read_text(encoding="utf-8"))["items"]
 

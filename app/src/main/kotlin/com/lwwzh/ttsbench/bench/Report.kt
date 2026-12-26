@@ -16,7 +16,17 @@ data class DeviceInfo(
     val sdkInt: Int,
     val abis: List<String>,
     val ortVersion: String,
-)
+) {
+    /** Coarse RAM-based device tier label (inferred; raw RAM is also recorded). */
+    val deviceTier: String
+        get() = when {
+            totalRamMb >= 12 * 1024 -> "flagship-tier"
+            totalRamMb >= 8 * 1024 -> "high-tier"
+            totalRamMb >= 6 * 1024 -> "mid-tier"
+            totalRamMb > 0 -> "entry-tier"
+            else -> "unknown"
+        }
+}
 
 data class RunMemory(
     var pssBeforeMb: Double = -1.0,
@@ -88,6 +98,8 @@ data class RunRecord(
     var thermalAfter: Int = -1,
     var batteryBeforePct: Int = -1,
     var batteryAfterPct: Int = -1,
+    var pluggedBefore: Boolean = false,
+    var pluggedAfter: Boolean = false,
     var rms: Double = -1.0,
     var peakAbs: Double = -1.0,
     var clipped: Boolean = false,
@@ -97,6 +109,8 @@ data class RunRecord(
         get() = if (audioDurationS > 0 && timings.totalSynthMs > 0) {
             (timings.totalSynthMs / 1000.0) / audioDurationS
         } else -1.0
+
+    val isInt4: Boolean get() = precisionDir.contains("int4", ignoreCase = true)
 
     fun toJson(): JSONObject = JSONObject()
         .put("packName", packName)
@@ -124,6 +138,8 @@ data class RunRecord(
         .put("thermalAfter", thermalAfter)
         .put("batteryBeforePct", batteryBeforePct)
         .put("batteryAfterPct", batteryAfterPct)
+        .put("pluggedBefore", pluggedBefore)
+        .put("pluggedAfter", pluggedAfter)
         .put("rms", rms)
         .put("peakAbs", peakAbs)
         .put("clipped", clipped)
@@ -149,29 +165,26 @@ object ReportWriter {
         return if (s.size % 2 == 1) s[mid] else (s[mid - 1] + s[mid]) / 2.0
     }
 
+    /** Median over valid (>= 0) samples only; -1 is the "unavailable" sentinel. */
+    fun medianValid(values: List<Double>): Double = median(values.filter { it >= 0 })
+
     fun toJson(device: DeviceInfo, header: SuiteHeader, runs: List<RunRecord>): String {
         val packsArr = JSONArray()
         header.packs.forEach { p ->
             val m = p.manifest
-            val filesArr = JSONArray()
-            m?.files?.forEach { f ->
-                filesArr.put(
-                    JSONObject()
-                        .put("path", f.path)
-                        .put("size", f.size)
-                        .put("sha256", f.sha256)
-                )
-            }
+            // Reuse the manifest's own JSON shape (files/source pins), then add
+            // the report-side fields. Manifest-less packs get empty defaults.
+            val entry = m?.toJson() ?: JSONObject()
+                .put("type", p.type)
+                .put("precisionDir", p.precisionDir)
+                .put("sourceRepo", "")
+                .put("sourceRevision", "")
+                .put("license", "")
+                .put("files", JSONArray())
             packsArr.put(
-                JSONObject()
+                entry
                     .put("name", p.name)
-                    .put("type", p.type)
-                    .put("precisionDir", p.precisionDir)
                     .put("totalBytes", p.totalBytes)
-                    .put("sourceRepo", m?.sourceRepo ?: "")
-                    .put("sourceRevision", m?.sourceRevision ?: "")
-                    .put("license", m?.license ?: "")
-                    .put("files", filesArr)
             )
         }
         val runsArr = JSONArray()
@@ -190,6 +203,7 @@ object ReportWriter {
                 .put("androidRelease", device.androidRelease)
                 .put("sdkInt", device.sdkInt)
                 .put("abis", JSONArray(device.abis))
+                .put("deviceTier", device.deviceTier)
                 .put("ortVersion", device.ortVersion))
             .put("packs", packsArr)
             .put("executionProvider", header.executionProvider)
@@ -213,7 +227,8 @@ object ReportWriter {
         sb.appendLine("- 时间：${header.startedAtIso}")
         sb.appendLine(
             "- 设备：${device.manufacturer} ${device.model}（SoC ${device.soc}，${device.cpus} 核，" +
-                "总内存 ${device.totalRamMb} MiB，Android ${device.androidRelease} / SDK ${device.sdkInt}）"
+                "总内存 ${device.totalRamMb} MiB，设备档次（按总内存推断）：${device.deviceTier}，" +
+                "Android ${device.androidRelease} / SDK ${device.sdkInt}）"
         )
         sb.appendLine("- ORT：${device.ortVersion}（${header.executionProvider} EP）")
         header.packs.forEach { p ->
@@ -226,15 +241,24 @@ object ReportWriter {
         sb.appendLine()
         sb.appendLine("## Headline（生产形态：threads=4，中位数）")
         sb.appendLine()
-        sb.appendLine("| 语料 | 文本字数 | 总合成(s) | RTF | 首块(ms) | 首帧(ms) | VmHWM(MiB) | 音频(s) |")
+        sb.appendLine("| 语料 | 文本字数 | 总合成(s) | RTF | 首块(ms) | 首帧(ms) | VmHWM累计峰值(MiB) | 音频(s) |")
         sb.appendLine("|---|---|---|---|---|---|---|---|")
-        // Headline = threads=4 samples of ONE pack (int4 preferred, never blended).
+        // Headline = threads=4 samples of ONE INT4 pack only (never another
+        // precision substituted under the production-headline label).
         val th4Ok = runs.filter { it.threads == 4 && it.status == RunStatus.OK }
-        val headlinePack = th4Ok.firstOrNull { it.precisionDir.contains("int4", ignoreCase = true) }?.packName
-            ?: th4Ok.firstOrNull()?.packName
+        val headlinePack = th4Ok.firstOrNull { it.isInt4 }?.packName
         val headline = if (headlinePack == null) emptyList() else th4Ok.filter { it.packName == headlinePack }
         if (headlinePack != null) {
-            sb.appendLine("- Headline pack：$headlinePack（threads=4，中位数；其余 pack/线程见附录）")
+            sb.appendLine("- Headline pack：$headlinePack（INT4，threads=4，中位数；其余 pack/线程见附录）")
+            val mixed = headline.groupBy { it.corpusId }.entries.any { (id, okRs) ->
+                runs.count { it.packName == headlinePack && it.threads == 4 && it.corpusId == id } > okRs.size
+            }
+            if (mixed) {
+                sb.appendLine("- 注意：部分语料的重复运行含失败项，下表的中位数仅取 OK 运行（OK 计数见附录状态列，失败明细见异常项）")
+            }
+            sb.appendLine()
+        } else if (runs.any { it.threads == 4 }) {
+            sb.appendLine("- Headline 不可用：无 INT4 threads=4 OK 运行（不以其他精度替代生产形态头条）")
             sb.appendLine()
         }
         if (headline.isEmpty()) {
@@ -249,7 +273,7 @@ object ReportWriter {
                         median(rs.map { it.rtf }),
                         median(rs.map { it.timings.firstChunkMs.toDouble() }).toLong(),
                         median(rs.map { it.timings.firstFrameMs.toDouble() }).toLong(),
-                        median(rs.map { it.memory.vmHwmMb }),
+                        medianValid(rs.map { it.memory.vmHwmMb }),
                         median(rs.map { it.audioDurationS }),
                     )
                 )
@@ -258,7 +282,7 @@ object ReportWriter {
         sb.appendLine()
         sb.appendLine("## 全扫描附录")
         sb.appendLine()
-        sb.appendLine("| 包 | 线程 | 语料 | 状态 | 总合成(s) | RTF | 首块(ms) | VmHWM(MiB) |")
+        sb.appendLine("| 包 | 线程 | 语料 | 状态 | 总合成(s) | RTF | 首块(ms) | VmHWM累计峰值(MiB) |")
         sb.appendLine("|---|---|---|---|---|---|---|---|")
         runs.groupBy { Triple(it.packName, it.threads, it.corpusId) }
             .entries
@@ -268,13 +292,52 @@ object ReportWriter {
                 if (ok.isEmpty()) {
                     sb.appendLine("| ${k.first} | ${k.second} | ${k.third} | ${rs.first().status.name} | | | | |")
                 } else {
+                    val statusLabel = if (ok.size == rs.size) "OK" else "OK ${ok.size}/${rs.size}"
                     sb.appendLine(
-                        "| %s | %d | %s | OK | %.3f | %.3f | %d | %.0f |".format(
-                            Locale.US, k.first, k.second, k.third,
+                        "| %s | %d | %s | %s | %.3f | %.3f | %d | %.0f |".format(
+                            Locale.US, k.first, k.second, k.third, statusLabel,
                             median(ok.map { it.timings.totalSynthMs / 1000.0 }),
                             median(ok.map { it.rtf }),
                             median(ok.map { it.timings.firstChunkMs.toDouble() }).toLong(),
-                            median(ok.map { it.memory.vmHwmMb }),
+                            medianValid(ok.map { it.memory.vmHwmMb }),
+                        )
+                    )
+                }
+            }
+        // Memory/stage detail (medians over OK runs). VmHWM is a cumulative
+        // probe-process peak (monotonic per fresh process per variant), so the
+        // detail column reports the variant peak, not a per-corpus median of
+        // cumulative values; per-item raw values stay in report.json.
+        val variantVmHwmPeak = runs.filter { it.status == RunStatus.OK }
+            .groupBy { it.packName to it.threads }
+            .mapValues { (_, rs) -> rs.map { it.memory.vmHwmMb }.filter { it >= 0 }.maxOrNull() ?: -1.0 }
+        sb.appendLine()
+        sb.appendLine("## 内存与阶段明细（中位数，OK 运行）")
+        sb.appendLine()
+        sb.appendLine("- VmHWM 为每个 probe 进程（每变体一个新进程）的累计峰值，下表取变体峰值；逐项原始值见 report.json。")
+        sb.appendLine()
+        sb.appendLine("| 包 | 线程 | 语料 | 加载(ms) | 帧数 | 前端(ms) | Prefill(ms) | Decode(ms) | Vocoder(ms) | PSSΔ(MiB) | VmRSS(MiB) | VmHWM变体峰值(MiB) | 原生堆峰值(MiB) | Java堆峰值(MiB) |")
+        sb.appendLine("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        runs.groupBy { Triple(it.packName, it.threads, it.corpusId) }
+            .entries
+            .sortedWith(compareBy({ it.key.first }, { it.key.second }, { it.key.third }))
+            .forEach { (k, rs) ->
+                val ok = rs.filter { it.status == RunStatus.OK }
+                if (ok.isNotEmpty()) {
+                    sb.appendLine(
+                        "| %s | %d | %s | %d | %d | %d | %d | %d | %d | %.1f | %.0f | %.0f | %.0f | %.0f |".format(
+                            Locale.US, k.first, k.second, k.third,
+                            medianValid(ok.map { it.timings.loadMs.toDouble() }).toLong(),
+                            medianValid(ok.map { it.frames.toDouble() }).toLong(),
+                            medianValid(ok.map { it.timings.frontendMs.toDouble() }).toLong(),
+                            medianValid(ok.map { it.timings.prefillMs.toDouble() }).toLong(),
+                            medianValid(ok.map { it.timings.decodeMs.toDouble() }).toLong(),
+                            medianValid(ok.map { it.timings.vocoderMs.toDouble() }).toLong(),
+                            medianValid(ok.map { it.memory.pssDeltaMb }),
+                            medianValid(ok.map { it.memory.vmRssMb }),
+                            variantVmHwmPeak[k.first to k.second] ?: -1.0,
+                            medianValid(ok.map { it.memory.nativePeakMb }),
+                            medianValid(ok.map { it.memory.javaPeakMb }),
                         )
                     )
                 }

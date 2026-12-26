@@ -29,7 +29,7 @@ python tools/preflight.py --pack models/qwen3cv-int4                   # desktop
 
 - Single module `:app` (`com.lwwzh.ttsbench`, arm64-only, `minSdk 26`, AGP 9.5.0 built-in Kotlin, Gradle 9.8.2). ORT pinned `1.29.0` (`onnxruntime-android-qnn`, CPU EP only, `com.qualcomm.qti` excluded — deliberately no QNN/NNAPI yet); bump only with reason, it's aligned with MicMask production.
 - `tts/` — `TtsBackend` interface + `Qwen3Adapter` (sole adapter; Kotlin port of pack's `reference/inference.py`: graphs resolved via `graphs/manifest.json` `sub_models`, defaults to `<name>.onnx`) + BPE tokenizer + sampling.
-- `probe/` — `ProbeService` runs in `:probe` process; a **fresh process per (pack, threads) variant** gives a clean VmHWM baseline and crash isolation (`ProbeWire` Messenger protocol; `MSG_EXIT` is handled on the binder thread so a hung worker can still be killed). Keep inference out of the main process.
+- `probe/` — `ProbeService` runs in `:probe` process; a **fresh process per (pack, threads) variant** gives a clean VmHWM baseline and crash isolation (`ProbeWire` Messenger protocol; `MSG_EXIT` is handled on a dedicated control thread, not queued behind the worker, so a hung worker can still be killed). Keep inference out of the main process.
 - `bench/` — planning/reporting/manifest/memory; `SuiteRunner` (Android-dependent) executes groups sequentially and continues past per-item failures (`OK/FAIL/CRASH/TIMEOUT/SILENT` recorded per item).
 
 ## Fidelity constraints (don't "optimize" these away)

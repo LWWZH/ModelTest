@@ -52,13 +52,12 @@ object ProcStatus {
         return -1L
     }
 
-    fun vmHwmMb(statusText: String): Double {
-        val kb = parseKb(statusText, "VmHWM")
-        return if (kb < 0) -1.0 else kb / 1024.0
-    }
+    fun vmHwmMb(statusText: String): Double = vmMb(statusText, "VmHWM")
 
-    fun vmRssMb(statusText: String): Double {
-        val kb = parseKb(statusText, "VmRSS")
+    fun vmRssMb(statusText: String): Double = vmMb(statusText, "VmRSS")
+
+    private fun vmMb(statusText: String, key: String): Double {
+        val kb = parseKb(statusText, key)
         return if (kb < 0) -1.0 else kb / 1024.0
     }
 

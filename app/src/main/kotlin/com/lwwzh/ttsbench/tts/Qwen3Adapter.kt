@@ -42,27 +42,10 @@ class Qwen3Adapter : TtsBackend {
 
     private fun talkerConfig(): JSONObject = cfg().getJSONObject("talker_config")
 
-    override fun capabilities(packDir: File): Capabilities {
-        val up = File(packDir, "upstream/config.json")
-        val root = JSONObject(up.readText())
-        val t = root.getJSONObject("talker_config")
-        fun keys(obj: JSONObject?): List<String> {
-            if (obj == null) return emptyList()
-            val out = ArrayList<String>()
-            val it = obj.keys()
-            while (it.hasNext()) out += it.next()
-            return out.sorted()
-        }
-        return Capabilities(
-            languages = keys(t.optJSONObject("codec_language_id")),
-            speakers = keys(t.optJSONObject("spk_id")),
-            modes = listOf("custom_voice"),
-        )
-    }
+    override fun capabilities(packDir: File): Capabilities = capabilitiesFor(packDir)
 
     override fun load(
         packDir: File,
-        precisionDir: String,
         threads: Int,
         log: (String) -> Unit,
     ): LoadResult {
@@ -219,21 +202,8 @@ class Qwen3Adapter : TtsBackend {
         }
     }
 
-    private fun emptyPastTensor(name: String): OnnxTensor {
-        val type = tensorInfo(talkerCache!!, name).type
-        val shape = longArrayOf(1, 8, 0, 128)
-        return when (type) {
-            OnnxJavaType.FLOAT16 -> OnnxTensor.createTensor(
-                env, ByteBuffer.allocate(0), shape, OnnxJavaType.FLOAT16
-            )
-            OnnxJavaType.BFLOAT16 -> OnnxTensor.createTensor(
-                env, ByteBuffer.allocate(0), shape, OnnxJavaType.BFLOAT16
-            )
-            else -> OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(FloatArray(0)), shape
-            )
-        }
-    }
+    private fun emptyPastTensor(name: String): OnnxTensor =
+        makeTensor(talkerCache!!, name, floats = FloatArray(0), shape = longArrayOf(1, 8, 0, 128))
 
     /** Read any float-typed output tensor into a FloatArray (+shape). */
     private fun readFloats(tensor: OnnxTensor): Pair<FloatArray, LongArray> {
@@ -369,11 +339,10 @@ class Qwen3Adapter : TtsBackend {
 
     override fun synthesize(
         request: SynthRequest,
-        onChunk: (AudioChunk) -> Unit,
         onProgress: (framesDone: Int) -> Unit,
     ): SynthResult {
         val cfgRoot = cfg()
-        val t = talkerConfig()
+        val talkerCfg = talkerConfig()
         val tok = tokenizer ?: error("tokenizer not loaded")
         val p = request.params
         val timings = StageTimings()
@@ -386,29 +355,29 @@ class Qwen3Adapter : TtsBackend {
         val ttsBos = cfgRoot.getInt("tts_bos_token_id")
         val ttsEos = cfgRoot.getInt("tts_eos_token_id")
         val ttsPad = cfgRoot.getInt("tts_pad_token_id")
-        val codecEos = t.getInt("codec_eos_token_id")
-        val codecPad = t.getInt("codec_pad_id")
-        val codecBos = t.getInt("codec_bos_id")
-        val vocab = t.getInt("vocab_size")
+        val codecEos = talkerCfg.getInt("codec_eos_token_id")
+        val codecPad = talkerCfg.getInt("codec_pad_id")
+        val codecBos = talkerCfg.getInt("codec_bos_id")
+        val vocab = talkerCfg.getInt("vocab_size")
 
         val assistant = "<|im_start|>assistant\n${request.text}<|im_end|>\n<|im_start|>assistant\n"
         val inputIds = tok.encode(assistant)
         require(inputIds.size >= 9) { "text tokenized too short for the assistant template" }
 
-        val (spec, h) = embedText(intArrayOf(ttsBos, ttsEos, ttsPad))
-        val bosE = rows(spec, h, 0, 1)
-        val eosE = rows(spec, h, 1, 2)
-        val padE = rows(spec, h, 2, 3)
+        val (specialEmbeds, h) = embedText(intArrayOf(ttsBos, ttsEos, ttsPad))
+        val bosE = rows(specialEmbeds, h, 0, 1)
+        val eosE = rows(specialEmbeds, h, 1, 2)
+        val padE = rows(specialEmbeds, h, 2, 3)
 
         val langKey = request.language.lowercase()
-        val langMap = t.optJSONObject("codec_language_id")
+        val langMap = talkerCfg.optJSONObject("codec_language_id")
         val languageId: Int? = if (langKey != "auto" && langMap != null && langMap.has(langKey)) {
             langMap.getInt(langKey)
         } else null
         val codecPrefill = if (languageId == null) {
-            intArrayOf(t.getInt("codec_nothink_id"), t.getInt("codec_think_bos_id"), t.getInt("codec_think_eos_id"))
+            intArrayOf(talkerCfg.getInt("codec_nothink_id"), talkerCfg.getInt("codec_think_bos_id"), talkerCfg.getInt("codec_think_eos_id"))
         } else {
-            intArrayOf(t.getInt("codec_think_id"), t.getInt("codec_think_bos_id"), languageId, t.getInt("codec_think_eos_id"))
+            intArrayOf(talkerCfg.getInt("codec_think_id"), talkerCfg.getInt("codec_think_bos_id"), languageId, talkerCfg.getInt("codec_think_eos_id"))
         }
         val (codec0, _) = embedCodec(codecPrefill)
         val (codec1, _) = embedCodec(intArrayOf(codecPad, codecBos))
@@ -416,7 +385,7 @@ class Qwen3Adapter : TtsBackend {
         var speakerIds: IntArray? = null
         val speaker = request.speaker
         if (!speaker.isNullOrEmpty()) {
-            val spkMap = t.optJSONObject("spk_id") ?: error("config has no spk_id table")
+            val spkMap = talkerCfg.optJSONObject("spk_id") ?: error("config has no spk_id table")
             require(spkMap.has(speaker.lowercase())) { "unknown speaker: $speaker" }
             speakerIds = intArrayOf(spkMap.getInt(speaker.lowercase()))
         }
@@ -444,11 +413,6 @@ class Qwen3Adapter : TtsBackend {
         val block2 = addInto(padE, bosCodecEmb)
         talkerIn = concat(listOf(talkerIn, block1, block2))
 
-        if (!request.instruct.isNullOrEmpty()) {
-            val instructText = "<|im_start|>user\n${request.instruct}<|im_end|>\n"
-            val (prefixEmb, _) = embedText(tok.encode(instructText))
-            talkerIn = concat(listOf(prefixEmb, talkerIn))
-        }
         val trailing = padE.copyOf() // [H]
         timings.frontendMs = nanoMs(tFront)
 
@@ -507,14 +471,13 @@ class Qwen3Adapter : TtsBackend {
                 timings.firstChunkMs = nanoMs(tStart)
             }
             decodedSamples += samples
-            onChunk(AudioChunk(samples, SAMPLE_RATE))
         }
 
         try {
         for (step in 0 until p.maxNewTokens) {
-            val v = if (logits.second.size == 3) logits.second[2].toInt() else vocab
-            val firstRow = DoubleArray(v) { i ->
-                logits.first[(logits.first.size - v) + i].toDouble()
+            val firstVocab = if (logits.second.size == 3) logits.second[2].toInt() else vocab
+            val firstRow = DoubleArray(firstVocab) { i ->
+                logits.first[(logits.first.size - firstVocab) + i].toDouble()
             }
             Sampling.applySuppression(firstRow, suppress)
             Sampling.applyRepetitionPenalty(firstRow, prevFirst, p.repetitionPenalty)
@@ -522,19 +485,19 @@ class Qwen3Adapter : TtsBackend {
             if (code0 == codecEos) break
             prevFirst += code0
 
-            val th = rows(hidden.first, h, hidden.first.size / h - 1, hidden.first.size / h)
+            val talkerHiddenRow = rows(hidden.first, h, hidden.first.size / h - 1, hidden.first.size / h)
             val codes16 = IntArray(16)
             codes16[0] = code0
             for (j in 1 until 16) {
-                val gl = run(
+                val predictorLogits = run(
                     codePredictor!!,
                     mapOf(
-                        "talker_hidden" to makeTensor(codePredictor!!, "talker_hidden", floats = th, shape = longArrayOf(1, h.toLong())),
+                        "talker_hidden" to makeTensor(codePredictor!!, "talker_hidden", floats = talkerHiddenRow, shape = longArrayOf(1, h.toLong())),
                         "codec_ids" to makeTensor(codePredictor!!, "codec_ids", longs = codes16.map { it.toLong() }.toLongArray(), shape = longArrayOf(1, 16)),
                     ),
                 ).first()
-                val gv = if (gl.second.size == 3) gl.second[2].toInt() else 2048
-                val row = DoubleArray(gv) { i -> gl.first[(j - 1) * gv + i].toDouble() }
+                val predictorVocab = if (predictorLogits.second.size == 3) predictorLogits.second[2].toInt() else 2048
+                val row = DoubleArray(predictorVocab) { i -> predictorLogits.first[(j - 1) * predictorVocab + i].toDouble() }
                 codes16[j] = Sampling.sample(row, p.subDoSample, p.subTopK, p.subTopP, p.subTemperature, rng)
             }
             allCodes += codes16
@@ -637,6 +600,34 @@ class Qwen3Adapter : TtsBackend {
         const val TYPE = "qwen3-tts-customvoice-onnx"
         const val SAMPLE_RATE = 24000
         const val DEC_FRAMES = 25
+
+        /** Curated UI defaults (order matters: first entries are the defaults). */
+        val DEFAULT_SPEAKERS = listOf(
+            "Vivian", "Serena", "Uncle_Fu", "Ryan", "Aiden", "Eric", "Dylan", "Ono_Anna", "Sohee"
+        )
+        val DEFAULT_LANGUAGES = listOf("Chinese", "English", "Auto")
+
+        /**
+         * Read capabilities straight from the pack's config.json without loading
+         * ORT sessions (UI spinner population). The authoritative validity check
+         * still happens in synthesize() against the same tables.
+         */
+        fun capabilitiesFor(packDir: File): Capabilities {
+            val root = JSONObject(File(packDir, "upstream/config.json").readText())
+            val talker = root.getJSONObject("talker_config")
+            fun keys(obj: JSONObject?): List<String> {
+                if (obj == null) return emptyList()
+                val out = ArrayList<String>()
+                val it = obj.keys()
+                while (it.hasNext()) out += it.next()
+                return out.sorted()
+            }
+            return Capabilities(
+                languages = keys(talker.optJSONObject("codec_language_id")),
+                speakers = keys(talker.optJSONObject("spk_id")),
+                modes = listOf("custom_voice"),
+            )
+        }
     }
 }
 
