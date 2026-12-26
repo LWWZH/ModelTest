@@ -265,8 +265,9 @@ class Qwen3Adapter : TtsBackend {
         try {
             session.run(inputs).use { result ->
                 val out = ArrayList<Pair<FloatArray, LongArray>>()
-                for (v in result) {
-                    out += readFloats(v as OnnxTensor)
+                // OrtSession.Result iterates Map.Entry in 1.29 - use index access.
+                for (i in 0 until result.size()) {
+                    out += readFloats(result.get(i) as OnnxTensor)
                 }
                 return out
             }

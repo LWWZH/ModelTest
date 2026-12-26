@@ -422,7 +422,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showRecord(rec: RunRecord) {
         doneRecords += rec
-        appendLog(ReportWriter.resultLine(rec))
+        // RESULT| line is already logged by SuiteRunner; don't duplicate it here.
         refreshResultsList()
     }
 

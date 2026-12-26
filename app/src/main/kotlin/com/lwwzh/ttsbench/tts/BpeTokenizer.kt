@@ -21,9 +21,12 @@ class BpeTokenizer(
     private val ranks: Map<Pair<String, String>, Int> =
         merges.withIndex().associate { (i, p) -> p to i }
     private val addedByText: List<AddedToken> = addedTokens.sortedByDescending { it.text.length }
-    // Java: (?U) = UNICODE_CHARACTER_CLASS, so \s/\d etc. are Unicode-aware.
-    private val regex: Regex =
-        Regex(if (pattern.startsWith("(?U)")) pattern else "(?U)$pattern")
+    // NOTE: Android ICU regex rejects both the (?U) inline flag and the
+    // UNICODE_CHARACTER_CLASS compile flag (caught by on-device smoke).
+    // ICU character classes are Unicode-aware by default; on desktop JVM
+    // \p{...} classes are Unicode too, only \s differs for exotic spaces.
+    private val regexPattern: java.util.regex.Pattern =
+        java.util.regex.Pattern.compile(pattern)
 
     fun encode(text: String): IntArray {
         val out = ArrayList<Int>()
@@ -52,8 +55,9 @@ class BpeTokenizer(
 
     private fun encodePlain(chunk: String): List<Int> {
         val out = ArrayList<Int>()
-        for (match in regex.findAll(chunk)) {
-            val piece = match.value
+        val matcher = regexPattern.matcher(chunk)
+        while (matcher.find()) {
+            val piece = matcher.group()
             if (piece.isEmpty()) continue
             val word = piece.toByteArray(Charsets.UTF_8).map { BYTE_TO_UNICODE[it.toInt() and 0xFF]!! }
             val merged = bpe(word)
