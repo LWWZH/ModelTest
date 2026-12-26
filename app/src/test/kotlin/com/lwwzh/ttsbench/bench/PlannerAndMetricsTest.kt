@@ -24,18 +24,22 @@ class PlannerAndMetricsTest {
     @Test fun quickUsesInt4PackAnd4Threads() {
         val packs = listOf(pack("p-fp16", "cpu_fp16"), pack("p-int4", "cpu_int4"))
         val plan = SuitePlanner.plan(packs, SuiteKind.QUICK, corpus)
-        // 1 pack x 1 thread-config x 2 corpus x (1 warmup + 3 repeats)
-        assertEquals(8, plan.size)
+        // Compressed protocol: 1 pack x 1 thread-config; ONE warmup (first
+        // corpus item only) + short x3 repeats + long x2 repeats.
+        assertEquals(6, plan.size)
         assertTrue(plan.all { it.packName == "p-int4" && it.threads == 4 })
-        assertEquals(6, SuitePlanner.measuredCount(plan))
+        assertEquals(5, SuitePlanner.measuredCount(plan))
         assertTrue(plan.first().warmup && plan.first().repeatIndex == -1)
+        assertEquals(1, plan.count { it.warmup })
         assertEquals(listOf(0, 1, 2), plan.filter { !it.warmup && it.corpusItem.id == "zh-short" }.map { it.repeatIndex })
+        assertEquals(listOf(0, 1), plan.filter { !it.warmup && it.corpusItem.id == "en-long" }.map { it.repeatIndex })
     }
 
     @Test fun fullSweepsThreadsAndPacks() {
         val packs = listOf(pack("p-int4", "cpu_int4"), pack("p-fp16", "cpu_fp16"))
         val plan = SuitePlanner.plan(packs, SuiteKind.FULL, corpus)
-        assertEquals(2 * 4 * 2 * 4, plan.size)
+        // 2 packs x 4 thread-configs x (1 warmup + 3 short + 2 long)
+        assertEquals(2 * 4 * 6, plan.size)
         assertEquals(listOf(1, 2, 4, 8), plan.map { it.threads }.distinct().sorted())
     }
 

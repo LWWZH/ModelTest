@@ -324,11 +324,11 @@ class SuiteRunner(
         }
     }
 
-    /** Prepend the same-corpus warmup item so a fresh process is warmed before measured repeats. */
+    /** Prepend the group's single warmup item so a fresh process is warmed before measured repeats. */
     private fun withWarmup(group: List<PlanItem>, work: List<PlanItem>): List<PlanItem> {
         val first = work.firstOrNull() ?: return work
         if (first.warmup) return work
-        val warm = group.firstOrNull { it.warmup && it.corpusItem.id == first.corpusItem.id } ?: return work
+        val warm = group.firstOrNull { it.warmup } ?: return work
         return listOf(warm) + work
     }
 

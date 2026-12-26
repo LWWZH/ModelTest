@@ -12,7 +12,17 @@ data class PlanItem(
 )
 
 object SuitePlanner {
-    const val REPEATS = 3 // measured repeats after 1 warmup (protocol)
+    // Compressed protocol (on-device pace ~0.5s/frame makes the original
+    // per-corpus warmup + 3 repeats everywhere take ~35 min for QUICK):
+    // ONE warmup per (pack, threads) load - it exercises every graph, so
+    // per-corpus warmups added nothing but time - plus measured repeats:
+    // short texts 3x (cheap, keeps median robust), long texts 2x (they
+    // dominate wall time and self-average over hundreds of frames).
+    const val REPEATS_SHORT = 3
+    const val REPEATS_LONG = 2
+
+    fun repeatsFor(item: CorpusItem): Int =
+        if (item.length == TextLength.LONG) REPEATS_LONG else REPEATS_SHORT
 
     val FULL_THREADS = listOf(1, 2, 4, 8)
     const val QUICK_THREADS = 4
@@ -20,7 +30,7 @@ object SuitePlanner {
     /**
      * QUICK: the int4 pack if present (else first pack), threads=4.
      * FULL: every pack x threads {1,2,4,8}.
-     * Order: pack -> threads -> corpus -> warmup, then repeats.
+     * Order: pack -> threads -> warmup(first corpus item only) -> measured runs.
      */
     fun plan(packs: List<PackInfo>, kind: SuiteKind, corpus: List<CorpusItem>): List<PlanItem> {
         require(packs.isNotEmpty()) { "no model packs installed" }
@@ -40,9 +50,11 @@ object SuitePlanner {
         val out = ArrayList<PlanItem>()
         for (pack in selected) {
             for (threads in threadsByPack(pack)) {
-                for (item in corpus) {
-                    out += PlanItem(pack.name, threads, item, warmup = true, repeatIndex = -1)
-                    for (r in 0 until REPEATS) {
+                corpus.forEachIndexed { ci, item ->
+                    if (ci == 0) {
+                        out += PlanItem(pack.name, threads, item, warmup = true, repeatIndex = -1)
+                    }
+                    for (r in 0 until repeatsFor(item)) {
                         out += PlanItem(pack.name, threads, item, warmup = false, repeatIndex = r)
                     }
                 }

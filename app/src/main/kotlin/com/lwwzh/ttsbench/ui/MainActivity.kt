@@ -273,7 +273,7 @@ class MainActivity : ComponentActivity() {
                     val prec = packs.firstOrNull { it.name == plan.firstOrNull()?.packName }?.precisionDir ?: "?"
                     "，$prec 包，4 线程"
                 }
-                "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本 × ${SuitePlanner.REPEATS} 重复$suffix）"
+                "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本，短文本×${SuitePlanner.REPEATS_SHORT}/长文本×${SuitePlanner.REPEATS_LONG}，含1次warmup/变体$suffix）"
             }
         } catch (e: Exception) {
             "计划不可用：${e.message}"

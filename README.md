@@ -44,7 +44,7 @@ python tools/preflight.py --pack models/qwen3cv-int4
 
 ## 测量口径
 
-- 每配置 1 次 warmup（丢弃）+ 3 次测量报中位数，保留全部原始值；插电运行、WakeLock 保活。
+- 压缩协议：每（包，线程）变体 1 次 warmup（组首条、丢弃）+ 短文本 3 次 / 长文本 2 次测量报中位数，保留全部原始值；插电运行、WakeLock 保活。按真机约 0.5s/帧估算，QUICK 约 19 分钟（原协议约 35 分钟）。
 - Headline = 生产形态（INT4、threads=4、与 MicMask 生产一致的 session 选项：`ALL_OPT` +
   intra 线程可调、inter 不设）；全扫描（FP16 + threads {1,2,4,8}）为附录。
 - 内存：PSS 前后差、VmHWM/VmRSS（probe 进程）、100ms 原生/Java 堆采样峰值。
