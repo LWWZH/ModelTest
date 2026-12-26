@@ -1,0 +1,54 @@
+{
+  "pack": "models\\qwen3cv-int4",
+  "precisionDir": "cpu_int4",
+  "sourceRepo": "onnx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+  "sourceRevision": "18b0bf898d211718bc33082fadc36a448e0cbc0c",
+  "seed": 0,
+  "note": "numpy PCG64 sampling; Android kotlin Random(seed) differs - listen comparison only",
+  "runs": [
+    {
+      "id": "zh-short",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "status": "OK",
+      "frames": 77,
+      "durationS": 6.16,
+      "genWallMs": 246269,
+      "rtfWall": 39.979,
+      "wav": "zh-short.wav"
+    },
+    {
+      "id": "zh-long",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "status": "OK",
+      "frames": 404,
+      "durationS": 32.32,
+      "genWallMs": 1328422,
+      "rtfWall": 41.102,
+      "wav": "zh-long.wav"
+    },
+    {
+      "id": "en-short",
+      "language": "English",
+      "speaker": "Ryan",
+      "status": "OK",
+      "frames": 59,
+      "durationS": 4.72,
+      "genWallMs": 182741,
+      "rtfWall": 38.716,
+      "wav": "en-short.wav"
+    },
+    {
+      "id": "en-long",
+      "language": "English",
+      "speaker": "Ryan",
+      "status": "OK",
+      "frames": 381,
+      "durationS": 30.48,
+      "genWallMs": 1208202,
+      "rtfWall": 39.639,
+      "wav": "en-long.wav"
+    }
+  ]
+}

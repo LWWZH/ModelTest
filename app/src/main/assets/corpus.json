@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "zh-short",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "length": "short",
+      "text": "傍晚的风从山口吹过来，远处的云慢慢染成了金色。"
+    },
+    {
+      "id": "zh-long",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "length": "long",
+      "text": "清晨的校园里，鸟鸣声从树梢间传来，学生们拎着书包从校门口走进来，三三两两地谈论着昨天的作业和即将到来的运动会。操场上，跑道被朝阳染成浅浅的金色，几位体育老师正在检查器械，为下午的比赛做准备。图书馆的阅览室也早早亮起了灯，窗边坐着几个备考的学生，他们埋头翻书，笔尖在纸上沙沙作响，整个校园在新的一天里显得安静而充满希望。"
+    },
+    {
+      "id": "en-short",
+      "language": "English",
+      "speaker": "Ryan",
+      "length": "short",
+      "text": "The evening wind is blowing softly over the hills."
+    },
+    {
+      "id": "en-long",
+      "language": "English",
+      "speaker": "Ryan",
+      "length": "long",
+      "text": "Every autumn, the small town at the foot of the mountain holds a harvest fair on the main square. Farmers bring baskets of apples, honey from the hives on the north slope, and bundles of dried herbs tied with twine. Children run between the stalls while their parents taste cider and listen to the band playing near the fountain. When the sun goes down, lanterns are lit along the river path, and the whole town gathers to watch the fireworks reflected on the water before walking home together under the stars."
+    }
+  ]
+}
