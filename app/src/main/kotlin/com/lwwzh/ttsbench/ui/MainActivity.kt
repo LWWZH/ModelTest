@@ -223,7 +223,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshPacks() {
         packsRoot.mkdirs()
-        packs = PackStore.scan(packsRoot)
+        packs = PackStore.scanAll(listOf(packsRoot, File(filesDir, "packs")))
         packStatusTv.text = if (packs.isEmpty()) {
             "（无 pack）用 tools/push_pack.ps1 推到 ${packsRoot.absolutePath}"
         } else {
@@ -244,7 +244,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshStorage() {
         val base = filesRoot()
-        val packBytes = if (packsRoot.exists()) Storage.dirSize(packsRoot) else 0
+        val packBytes = packs.sumOf { it.totalBytes }
         val resBytes = if (resultsRoot.exists()) Storage.dirSize(resultsRoot) else 0
         val free = try {
             StatFs(base.absolutePath).availableBytes
@@ -588,6 +588,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun appendLog(line: String) {
+        android.util.Log.i("ttsbench", line)
         if (!::logTv.isInitialized) return
         val sb = StringBuilder(logTv.text)
         if (sb.isNotEmpty()) sb.append("\n")

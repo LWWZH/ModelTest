@@ -127,6 +127,23 @@ data class PackInfo(
 }
 
 object PackStore {
+    /**
+     * Scan several packs roots (external first, then internal filesDir fallback:
+     * adb-push delivery to external Android/data dirs is blocked by FUSE uid
+     * isolation on modern Android, while run-as copies into internal storage
+     * work - same preference order as MicMask's TtsAssetStore).
+     * Dedupes by pack name, earlier roots win.
+     */
+    fun scanAll(roots: List<File>): List<PackInfo> {
+        val byName = LinkedHashMap<String, PackInfo>()
+        for (root in roots) {
+            for (info in scan(root)) {
+                if (info.name !in byName) byName[info.name] = info
+            }
+        }
+        return byName.values.toList()
+    }
+
     /** packsRoot/<packName>/manifest.json ; model files may nest below it. */
     fun scan(packsRoot: File): List<PackInfo> {
         if (!packsRoot.isDirectory) return emptyList()
