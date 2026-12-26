@@ -42,8 +42,8 @@ class PlannerAndMetricsTest {
     @Test fun timeoutsByLength() {
         val short = PlanItem("p", 4, corpus[0], false, 0)
         val long = PlanItem("p", 4, corpus[1], false, 0)
-        assertEquals(180_000L, SuitePlanner.timeoutMsFor(short))
-        assertEquals(300_000L, SuitePlanner.timeoutMsFor(long))
+        assertEquals(900_000L, SuitePlanner.timeoutMsFor(short))
+        assertEquals(2_700_000L, SuitePlanner.timeoutMsFor(long))
     }
 
     @Test fun audioCheckMetrics() {

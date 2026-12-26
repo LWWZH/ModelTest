@@ -51,9 +51,13 @@ object SuitePlanner {
         return out
     }
 
-    /** Per-item wall-clock timeout (protocol: 180s, long texts 300s). */
+    /**
+     * Per-item wall-clock timeout. Started at perftest-style 180s/300s, raised
+     * after desktop preflight measured ~3.3 s/frame for INT4 CPU generation
+     * (long corpus item ≈ 22 min at that pace): short 900s, long 2700s.
+     */
     fun timeoutMsFor(item: PlanItem): Long =
-        if (item.corpusItem.length == TextLength.LONG) 300_000L else 180_000L
+        if (item.corpusItem.length == TextLength.LONG) 2_700_000L else 900_000L
 
     fun measuredCount(plan: List<PlanItem>): Int = plan.count { !it.warmup }
 }

@@ -48,7 +48,7 @@ python tools/preflight.py --pack models/qwen3cv-int4
 - Headline = 生产形态（INT4、threads=4、与 MicMask 生产一致的 session 选项：`ALL_OPT` +
   intra 线程可调、inter 不设）；全扫描（FP16 + threads {1,2,4,8}）为附录。
 - 内存：PSS 前后差、VmHWM/VmRSS（probe 进程）、100ms 原生/Java 堆采样峰值。
-- 失败状态逐项记录（`OK/FAIL/CRASH/TIMEOUT/SILENT`），单项超时 180s/长文本 300s，suite 不因单项失败中止。
+- 失败状态逐项记录（`OK/FAIL/CRASH/TIMEOUT/SILENT`），单项超时短文本 900s/长文本 2700s（桌面预飞实测约 3.3s/帧，perftest 式 180s 必然误杀），suite 不因单项失败中止。
 - 生成参数用上游默认并逐 run 记录（seed=0）；文本归一化默认跳过，语料为无需归一化的纯文本。
 
 ## 已知边界
