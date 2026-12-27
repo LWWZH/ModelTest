@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import com.lwwzh.ttsbench.probe.ItemError
+import com.lwwzh.ttsbench.probe.ItemOutcome
 import com.lwwzh.ttsbench.probe.LoadError
 import com.lwwzh.ttsbench.probe.ProbeClient
 import com.lwwzh.ttsbench.tts.GenerationParams
@@ -21,8 +22,8 @@ import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** Battery snapshot for guard checks. */
-data class BatteryState(val percent: Int, val plugged: Boolean)
+/** Battery snapshot for guard checks (+ temperature for the report, MicMask TtsBench parity). */
+data class BatteryState(val percent: Int, val plugged: Boolean, val tempC: Double = -1.0)
 
 /**
  * One suite (or single-run) execution request. Bundles the parameters that
@@ -62,6 +63,7 @@ class SuiteRunner(
     private var currentLoadMs: Long = -1
     private var currentMode: String = "unknown"
     private var startedAtIso: String = isoNow()
+    private var stateStart: DeviceStateSnapshot? = null
     private var active: Boolean = false
 
     private fun logLine(s: String) {
@@ -80,6 +82,7 @@ class SuiteRunner(
         logLines.clear()
         verifiedPacks.clear()
         startedAtIso = isoNow()
+        stateStart = deviceStateSnapshot()
         singleMode = request.outDir == null
         this.plan = request.plan
         this.packsByName = request.packsByName
@@ -102,11 +105,11 @@ class SuiteRunner(
             )
         }
         if (suiteKind == SuiteKind.FULL &&
-            request.packsByName.values.none { !it.isInt4 }
+            request.packsByName.values.none { it.precisionDir.contains("fp16", ignoreCase = true) }
         ) {
             logLine(
                 "WARNING: FULL appendix has no FP16 pack installed - the scan will cover " +
-                    "INT4 x threads only. Build one with: python tools/make_pack.py --precision cpu_fp16"
+                    "installed packs x threads only. Build FP16 with: python tools/make_pack.py --precision cpu_fp16"
             )
         }
         nextGroup(0)
@@ -220,6 +223,7 @@ class SuiteRunner(
             if (item.warmup) " warmup" else " r${item.repeatIndex}"
         logLine("run $label (${item.corpusItem.text.length} chars, ${item.corpusItem.language}/${item.corpusItem.speaker})")
         val batteryBefore = batteryState(context)
+        val headroomBefore = DeviceStatus.thermalHeadroom(context)
         client.runItem(
             text = item.corpusItem.text,
             language = item.corpusItem.language,
@@ -230,6 +234,7 @@ class SuiteRunner(
             onProgress = { frames -> onProgress(label, frames) },
         ) { res ->
             val batteryAfter = batteryState(context)
+            val headroomAfter = DeviceStatus.thermalHeadroom(context)
             res.onSuccess { outcome ->
                 if (item.warmup) {
                     wavOut.delete()
@@ -238,43 +243,18 @@ class SuiteRunner(
                             "prefill=${outcome.prefillMs} decode=${outcome.decodeMs} vocoder=${outcome.vocoderMs} " +
                             "frames=${outcome.frames}"
                     )
+                    // FULL records warmup runs like MicMask's raw runs (flagged
+                    // warmup=true, WAV discarded, never sent to the UI); QUICK
+                    // warmups stay unrecorded as before.
+                    if (suiteKind == SuiteKind.FULL) {
+                        val record = baseRecord(item, pack)
+                        fillOutcomeRecord(record, outcome, batteryBefore, batteryAfter, headroomBefore, headroomAfter, wavName = null)
+                        records += record
+                    }
                     runItems(index, group, rest, restarts)
                 } else {
-                    val record = baseRecord(item, pack).apply {
-                        status = if (outcome.silent) RunStatus.SILENT else RunStatus.OK
-                        frames = outcome.frames
-                        audioDurationS = outcome.durationS
-                        sampleRate = outcome.sampleRate
-                        batteryBeforePct = batteryBefore.percent
-                        batteryAfterPct = batteryAfter.percent
-                        pluggedBefore = batteryBefore.plugged
-                        pluggedAfter = batteryAfter.plugged
-                        thermalBefore = outcome.thermalBefore
-                        thermalAfter = outcome.thermalAfter
-                        cpuPercent = outcome.cpuPercent
-                        rms = outcome.rms
-                        peakAbs = outcome.peakAbs
-                        clipped = outcome.clipped
-                        wavFile = wavOut.name
-                    }
-                    record.timings.apply {
-                        loadMs = currentLoadMs
-                        frontendMs = outcome.frontendMs
-                        prefillMs = outcome.prefillMs
-                        decodeMs = outcome.decodeMs
-                        vocoderMs = outcome.vocoderMs
-                        totalSynthMs = outcome.totalMs
-                        firstFrameMs = outcome.firstFrameMs
-                        firstChunkMs = outcome.firstChunkMs
-                    }
-                    record.memory.apply {
-                        pssBeforeMb = outcome.pssBeforeMb
-                        pssAfterMb = outcome.pssAfterMb
-                        vmHwmMb = outcome.vmHwmMb
-                        vmRssMb = outcome.vmRssMb
-                        nativePeakMb = outcome.nativePeakMb
-                        javaPeakMb = outcome.javaPeakMb
-                    }
+                    val record = baseRecord(item, pack)
+                    fillOutcomeRecord(record, outcome, batteryBefore, batteryAfter, headroomBefore, headroomAfter, wavName = wavOut.name)
                     records += record
                     onItem(record)
                     logLine(ReportWriter.resultLine(record))
@@ -284,27 +264,38 @@ class SuiteRunner(
             res.onFailure { e ->
                 val (status, desc) = describeItemError(e)
                 logLine("run $label FAILED status=$status : ${desc.take(300)}")
-                var recorded = false
-                if (!item.warmup) {
+                // Measured failures always record; FULL warmup failures record
+                // too (flagged). Warmups never go to the UI / RESULT line.
+                if (!item.warmup || suiteKind == SuiteKind.FULL) {
                     val record = baseRecord(item, pack).apply {
                         this.status = status
                         error = desc.take(1000)
                         batteryBeforePct = batteryBefore.percent
                         batteryAfterPct = batteryAfter.percent
+                        batteryTempBeforeC = batteryBefore.tempC
+                        batteryTempAfterC = batteryAfter.tempC
                         pluggedBefore = batteryBefore.plugged
                         pluggedAfter = batteryAfter.plugged
+                        thermalHeadroomBefore = headroomBefore
+                        thermalHeadroomAfter = headroomAfter
                         timings.loadMs = currentLoadMs
                     }
                     records += record
-                    onItem(record)
-                    logLine(ReportWriter.resultLine(record))
-                    recorded = true
+                    if (!item.warmup) {
+                        onItem(record)
+                        logLine(ReportWriter.resultLine(record))
+                    }
                 }
                 // Probe state is unknown after a failure: restart the group
                 // process before continuing (bounded restarts per group,
-                // warmup re-run first in the fresh process).
-                val nextWork = if (!recorded) work else rest
-                restartGroup(index, group, nextWork, restarts, status, desc)
+                // warmup re-run first in the fresh process). A failed warmup
+                // retries the same work item; a failed measured run advances.
+                val nextWork = if (item.warmup) work else rest
+                // A FULL warmup failure was just recorded above and heads
+                // nextWork; if the restart budget is exhausted it must not be
+                // recorded again by failRemaining (phantom duplicate attempt).
+                val headAlreadyRecorded = item.warmup && suiteKind == SuiteKind.FULL
+                restartGroup(index, group, nextWork, restarts, status, desc, headAlreadyRecorded)
             }
         }
     }
@@ -337,6 +328,7 @@ class SuiteRunner(
         restarts: Int,
         lastStatus: RunStatus,
         cause: String,
+        headAlreadyRecorded: Boolean = false,
     ) {
         if (stopped) {
             client.shutdown { nextGroup(index + 1) }
@@ -344,7 +336,8 @@ class SuiteRunner(
         }
         if (restarts >= 2) {
             logLine("restart budget exhausted (${cause.take(120)}); failing remaining group items as $lastStatus")
-            failRemaining(nextWork, lastStatus, "probe restart budget exhausted after: ${cause.take(200)}")
+            val remaining = if (headAlreadyRecorded) nextWork.drop(1) else nextWork
+            failRemaining(remaining, lastStatus, "probe restart budget exhausted after: ${cause.take(200)}")
             client.shutdown { nextGroup(index + 1) }
             return
         }
@@ -354,12 +347,83 @@ class SuiteRunner(
         }
     }
 
-    /** Prepend the group's single warmup item so a fresh process is warmed before measured repeats. */
+    /**
+     * Prepend a warmup item so a fresh process is warmed before measured
+     * repeats: the warmup matching the next corpus item (FULL has one per
+     * corpus item), falling back to the group's first warmup (QUICK).
+     */
     private fun withWarmup(group: List<PlanItem>, work: List<PlanItem>): List<PlanItem> {
         val first = work.firstOrNull() ?: return work
         if (first.warmup) return work
-        val warm = group.firstOrNull { it.warmup } ?: return work
+        val warm = group.firstOrNull {
+            it.warmup && it.packName == first.packName && it.threads == first.threads &&
+                it.corpusItem.id == first.corpusItem.id
+        } ?: group.firstOrNull { it.warmup } ?: return work
         return listOf(warm) + work
+    }
+
+    /** MicMask TtsBench-style before/after state snapshot (thermal + headroom + battery). */
+    private fun deviceStateSnapshot(): DeviceStateSnapshot {
+        val b = batteryState(context)
+        return DeviceStateSnapshot(
+            thermal = thermalStatus(context),
+            thermalHeadroom = DeviceStatus.thermalHeadroom(context),
+            batteryPercent = b.percent,
+            batteryTempC = b.tempC,
+            plugged = b.plugged,
+            timeMs = System.currentTimeMillis(),
+        )
+    }
+
+    /** Stamp one probe outcome (success path) onto a record; shared by measured and FULL warmup runs. */
+    private fun fillOutcomeRecord(
+        record: RunRecord,
+        outcome: ItemOutcome,
+        batteryBefore: BatteryState,
+        batteryAfter: BatteryState,
+        headroomBefore: Double,
+        headroomAfter: Double,
+        wavName: String?,
+    ) {
+        record.apply {
+            status = if (outcome.silent) RunStatus.SILENT else RunStatus.OK
+            frames = outcome.frames
+            audioDurationS = outcome.durationS
+            sampleRate = outcome.sampleRate
+            batteryBeforePct = batteryBefore.percent
+            batteryAfterPct = batteryAfter.percent
+            batteryTempBeforeC = batteryBefore.tempC
+            batteryTempAfterC = batteryAfter.tempC
+            pluggedBefore = batteryBefore.plugged
+            pluggedAfter = batteryAfter.plugged
+            thermalBefore = outcome.thermalBefore
+            thermalAfter = outcome.thermalAfter
+            thermalHeadroomBefore = headroomBefore
+            thermalHeadroomAfter = headroomAfter
+            cpuPercent = outcome.cpuPercent
+            rms = outcome.rms
+            peakAbs = outcome.peakAbs
+            clipped = outcome.clipped
+            wavFile = wavName
+        }
+        record.timings.apply {
+            loadMs = currentLoadMs
+            frontendMs = outcome.frontendMs
+            prefillMs = outcome.prefillMs
+            decodeMs = outcome.decodeMs
+            vocoderMs = outcome.vocoderMs
+            totalSynthMs = outcome.totalMs
+            firstFrameMs = outcome.firstFrameMs
+            firstChunkMs = outcome.firstChunkMs
+        }
+        record.memory.apply {
+            pssBeforeMb = outcome.pssBeforeMb
+            pssAfterMb = outcome.pssAfterMb
+            vmHwmMb = outcome.vmHwmMb
+            vmRssMb = outcome.vmRssMb
+            nativePeakMb = outcome.nativePeakMb
+            javaPeakMb = outcome.javaPeakMb
+        }
     }
 
     private fun baseRecord(item: PlanItem, pack: PackInfo): RunRecord = RunRecord(
@@ -372,15 +436,19 @@ class SuiteRunner(
         speaker = item.corpusItem.speaker,
         threads = item.threads,
         repeatIndex = item.repeatIndex,
+        warmup = item.warmup,
         params = GenerationParams(),
         mode = currentMode,
     )
 
     private fun failRemaining(items: List<PlanItem>, status: RunStatus, error: String) {
         for (item in items) {
-            if (item.warmup) continue
+            // QUICK warmups stay unrecorded; FULL records guard/load failures
+            // for warmups too (MicMask raw runs), still excluding them from UI.
+            if (item.warmup && suiteKind != SuiteKind.FULL) continue
             val pack = packsByName[item.packName]
             val battery = batteryState(context)
+            val headroom = DeviceStatus.thermalHeadroom(context)
             val record = if (pack != null) {
                 baseRecord(item, pack)
             } else {
@@ -394,6 +462,7 @@ class SuiteRunner(
                     speaker = item.corpusItem.speaker,
                     threads = item.threads,
                     repeatIndex = item.repeatIndex,
+                    warmup = item.warmup,
                     params = GenerationParams(),
                     mode = currentMode,
                 )
@@ -403,13 +472,19 @@ class SuiteRunner(
                 this.error = error
                 batteryBeforePct = battery.percent
                 batteryAfterPct = battery.percent
+                batteryTempBeforeC = battery.tempC
+                batteryTempAfterC = battery.tempC
                 pluggedBefore = battery.plugged
                 pluggedAfter = battery.plugged
+                thermalHeadroomBefore = headroom
+                thermalHeadroomAfter = headroom
                 timings.loadMs = currentLoadMs
             }
             records += record
-            onItem(record)
-            logLine(ReportWriter.resultLine(record))
+            if (!item.warmup) {
+                onItem(record)
+                logLine(ReportWriter.resultLine(record))
+            }
         }
     }
 
@@ -442,6 +517,9 @@ class SuiteRunner(
             startedAtIso = startedAtIso,
             packs = headerPacks,
             notes = notes,
+            finishedAtIso = isoNow(),
+            stateStart = stateStart,
+            stateEnd = deviceStateSnapshot(),
         )
         val logSnapshot = ArrayList(logLines)
         Thread({
@@ -459,6 +537,9 @@ class SuiteRunner(
                 val deviceTxt = buildString {
                     appendLine("manufacturer=${device.manufacturer}")
                     appendLine("model=${device.model}")
+                    appendLine("device=${device.device}")
+                    appendLine("hardware=${device.hardware}")
+                    appendLine("app=${device.app}")
                     appendLine("soc=${device.soc}")
                     appendLine("cpus=${device.cpus}")
                     appendLine("totalRamMb=${device.totalRamMb}")
@@ -540,9 +621,11 @@ class SuiteRunner(
                 val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
                 val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
                 val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
                 BatteryState(
                     percent = if (level < 0 || scale <= 0) -1 else level * 100 / scale,
                     plugged = plugged != 0,
+                    tempC = if (tempTenths == Int.MIN_VALUE) -1.0 else tempTenths / 10.0,
                 )
             } catch (e: Exception) {
                 BatteryState(-1, false)
@@ -561,6 +644,10 @@ class SuiteRunner(
             } else {
                 listOf(Build.HARDWARE, Build.BOARD, Build.DEVICE).firstOrNull { it.isNotEmpty() } ?: "unknown"
             }
+            val appLabel = runCatching {
+                val ver = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                if (ver.isNullOrEmpty()) context.packageName else "${context.packageName} $ver"
+            }.getOrDefault(context.packageName)
             return DeviceInfo(
                 manufacturer = Build.MANUFACTURER ?: "",
                 model = Build.MODEL ?: "",
@@ -571,6 +658,9 @@ class SuiteRunner(
                 sdkInt = Build.VERSION.SDK_INT,
                 abis = Build.SUPPORTED_ABIS.toList(),
                 ortVersion = ortVersion,
+                device = Build.DEVICE ?: "",
+                hardware = Build.HARDWARE ?: "",
+                app = appLabel,
             )
         }
 

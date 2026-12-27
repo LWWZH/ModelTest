@@ -1,0 +1,97 @@
+{
+  "pack": "models\\m5-tts-50m-fp32",
+  "precisionDir": "fp32",
+  "sourceRepo": "ASLP-lab/M5-TTS-50M-ONNX",
+  "sourceRevision": "6a009494173b36257c1dc8611625956de08b27f3",
+  "seed": 0,
+  "threads": 4,
+  "maxFrames": 500,
+  "loadMs": 6183,
+  "note": "numpy PCG64 exponential noise; Android kotlin Random(seed) differs - listen comparison only. No TN applied.",
+  "runs": [
+    {
+      "id": "zh-short",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "voice": "ASLP default voice",
+      "status": "OK",
+      "frames": 63,
+      "durationS": 4.94,
+      "genWallMs": 10100,
+      "secPerFrame": 0.16,
+      "rtfWall": 2.045,
+      "rms": 0.06506,
+      "timingsMs": {
+        "frontendMs": 11,
+        "prefillMs": 40,
+        "vocoderMs": 5298,
+        "totalMs": 10099,
+        "decodeMs": 4750
+      },
+      "wav": "zh-short.wav"
+    },
+    {
+      "id": "zh-long",
+      "language": "Chinese",
+      "speaker": "Vivian",
+      "voice": "ASLP default voice",
+      "status": "OK",
+      "frames": 409,
+      "durationS": 32.62,
+      "genWallMs": 55272,
+      "secPerFrame": 0.135,
+      "rtfWall": 1.694,
+      "rms": 0.05795,
+      "timingsMs": {
+        "frontendMs": 1,
+        "prefillMs": 90,
+        "vocoderMs": 24091,
+        "totalMs": 55271,
+        "decodeMs": 31089
+      },
+      "wav": "zh-long.wav"
+    },
+    {
+      "id": "en-short",
+      "language": "English",
+      "speaker": "Ryan",
+      "voice": "ASLP default voice",
+      "status": "OK",
+      "frames": 57,
+      "durationS": 4.46,
+      "genWallMs": 9513,
+      "secPerFrame": 0.167,
+      "rtfWall": 2.133,
+      "rms": 0.06474,
+      "timingsMs": {
+        "frontendMs": 1,
+        "prefillMs": 70,
+        "vocoderMs": 5331,
+        "totalMs": 9512,
+        "decodeMs": 4110
+      },
+      "wav": "en-short.wav"
+    },
+    {
+      "id": "en-long",
+      "language": "English",
+      "speaker": "Ryan",
+      "voice": "ASLP default voice",
+      "status": "OK",
+      "frames": 309,
+      "durationS": 24.62,
+      "genWallMs": 43302,
+      "secPerFrame": 0.14,
+      "rtfWall": 1.759,
+      "rms": 0.04867,
+      "timingsMs": {
+        "frontendMs": 1,
+        "prefillMs": 109,
+        "vocoderMs": 18945,
+        "totalMs": 43302,
+        "decodeMs": 24247
+      },
+      "wav": "en-long.wav"
+    }
+  ]
+}

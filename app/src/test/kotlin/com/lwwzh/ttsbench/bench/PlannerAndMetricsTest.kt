@@ -2,6 +2,7 @@ package com.lwwzh.ttsbench.bench
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
@@ -38,9 +39,53 @@ class PlannerAndMetricsTest {
     @Test fun fullSweepsThreadsAndPacks() {
         val packs = listOf(pack("p-int4", "cpu_int4"), pack("p-fp16", "cpu_fp16"))
         val plan = SuitePlanner.plan(packs, SuiteKind.FULL, corpus)
-        // 2 packs x 4 thread-configs x (1 warmup + 3 short + 2 long)
-        assertEquals(2 * 4 * 6, plan.size)
+        // MicMask-standard FULL: 2 packs x 4 thread-configs x per corpus
+        // (1 warmup + 3 measured) - long texts get the full 3 repeats too.
+        assertEquals(2 * 4 * 8, plan.size)
+        assertEquals(2 * 4 * 6, SuitePlanner.measuredCount(plan))
         assertEquals(listOf(1, 2, 4, 8), plan.map { it.threads }.distinct().sorted())
+    }
+
+    @Test fun fullWarmupPrecedesEachCorpusItem() {
+        val plan = SuitePlanner.plan(listOf(pack("p-int4", "cpu_int4")), SuiteKind.FULL, corpus)
+        // First variant (threads=1): warmup+3 for zh-short, then warmup+3 for en-long.
+        val firstVariant = plan.filter { it.threads == 1 }
+        assertEquals(
+            listOf(true, false, false, false, true, false, false, false),
+            firstVariant.map { it.warmup },
+        )
+        assertEquals(
+            listOf("zh-short", "zh-short", "zh-short", "zh-short", "en-long", "en-long", "en-long", "en-long"),
+            firstVariant.map { it.corpusItem.id },
+        )
+        assertEquals(listOf(0, 1, 2), firstVariant.filter { !it.warmup && it.corpusItem.id == "en-long" }.map { it.repeatIndex })
+        // repeatsFor is kind-split: FULL uniform 3, QUICK keeps short3/long2.
+        assertEquals(3, SuitePlanner.repeatsFor(corpus[1], SuiteKind.FULL))
+        assertEquals(2, SuitePlanner.repeatsFor(corpus[1], SuiteKind.QUICK))
+        assertEquals(3, SuitePlanner.repeatsFor(corpus[0], SuiteKind.FULL))
+    }
+
+    @Test fun quickRejectsM5Fp32PackFullIncludesIt() {
+        val m5 = PackInfo(
+            name = "m5-tts-50m-fp32",
+            dir = File("/nonexistent/m5-tts-50m-fp32"),
+            manifest = PackManifest(
+                type = "m5-tts-50m-onnx", sourceRepo = "ASLP-lab/M5-TTS-50M-ONNX", sourceRevision = "x",
+                precisionDir = "fp32", license = "Apache-2.0", files = emptyList(),
+            ),
+            totalBytes = 0,
+        )
+        // Headline stays Qwen-INT4-only: an FP32 M5 pack must never satisfy
+        // QUICK, but FULL sweeps it like any other installed pack.
+        try {
+            SuitePlanner.plan(listOf(m5), SuiteKind.QUICK, corpus)
+            fail("QUICK must require an INT4 pack")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("INT4"))
+        }
+        val full = SuitePlanner.plan(listOf(m5), SuiteKind.FULL, corpus)
+        assertTrue(full.all { it.packName == "m5-tts-50m-fp32" })
+        assertEquals(4 * 8, full.size)
     }
 
     @Test fun timeoutsByLength() {

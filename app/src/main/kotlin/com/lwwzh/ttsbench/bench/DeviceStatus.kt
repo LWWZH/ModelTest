@@ -17,4 +17,16 @@ object DeviceStatus {
             -1
         }
     }
+
+    /** PowerManager thermal headroom (0..1), API30+; -1 below/unavailable (MicMask TtsBench parity). */
+    fun thermalHeadroom(context: Context): Double {
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val pm = context.getSystemService(PowerManager::class.java)
+                pm?.getThermalHeadroom(0)?.toDouble() ?: -1.0
+            } else -1.0
+        } catch (e: Exception) {
+            -1.0
+        }
+    }
 }

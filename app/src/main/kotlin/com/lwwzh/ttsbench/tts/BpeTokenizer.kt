@@ -17,6 +17,10 @@ class BpeTokenizer(
     merges: List<Pair<String, String>>,
     private val addedTokens: List<AddedToken>,
     private val pattern: String = DEFAULT_PATTERN,
+    // Post-processor BOS/EOS (M5/Llama-style template processing). Null for
+    // Qwen2, whose tokenizer.json adds neither - behavior unchanged there.
+    private val bosId: Int? = null,
+    private val eosId: Int? = null,
 ) {
     private val ranks: Map<Pair<String, String>, Int> =
         merges.withIndex().associate { (i, p) -> p to i }
@@ -29,6 +33,7 @@ class BpeTokenizer(
 
     fun encode(text: String): IntArray {
         val out = ArrayList<Int>()
+        bosId?.let { out += it }
         var i = 0
         val plain = StringBuilder()
         fun flushPlain() {
@@ -49,15 +54,16 @@ class BpeTokenizer(
             }
         }
         flushPlain()
+        eosId?.let { out += it }
         return out.toIntArray()
     }
 
     private fun encodePlain(chunk: String): List<Int> {
         val out = ArrayList<Int>()
         val matcher = regexPattern.matcher(chunk)
-        while (matcher.find()) {
-            val piece = matcher.group()
-            if (piece.isEmpty()) continue
+        var coveredEnd = 0
+        fun encodePiece(piece: String) {
+            if (piece.isEmpty()) return
             val word = piece.toByteArray(Charsets.UTF_8).map { BYTE_TO_UNICODE[it.toInt() and 0xFF]!! }
             val merged = bpe(word)
             for (tok in merged) {
@@ -65,6 +71,19 @@ class BpeTokenizer(
                     ?: throw IllegalArgumentException("token not in vocab: '$tok'")
                 out += id
             }
+        }
+        // The pre-tokenizer pattern should cover the whole chunk; encode any
+        // gap explicitly instead of silently dropping unmatched characters
+        // (upstream M5 Tokenizer.java does the same).
+        while (matcher.find()) {
+            if (matcher.start() > coveredEnd) {
+                encodePiece(chunk.substring(coveredEnd, matcher.start()))
+            }
+            encodePiece(matcher.group())
+            coveredEnd = matcher.end()
+        }
+        if (coveredEnd < chunk.length) {
+            encodePiece(chunk.substring(coveredEnd))
         }
         return out
     }
@@ -144,7 +163,7 @@ class BpeTokenizer(
             bs.zip(cs).associate { (b, c) -> b to c.toChar().toString() }
         }
 
-        fun fromTokenizerJson(jsonText: String): BpeTokenizer {
+        fun fromTokenizerJson(jsonText: String, bosId: Int? = null, eosId: Int? = null): BpeTokenizer {
             val root = JSONObject(jsonText)
             val model = root.getJSONObject("model")
             val vocabObj = model.getJSONObject("vocab")
@@ -195,7 +214,7 @@ class BpeTokenizer(
                     patternOf(step.opt("pattern"))?.let { pattern = it; break }
                 }
             }
-            return BpeTokenizer(vocab, merges, added, pattern)
+            return BpeTokenizer(vocab, merges, added, pattern, bosId, eosId)
         }
     }
 }

@@ -101,4 +101,54 @@ class SamplingAndBpeTest {
             assertArrayEquals("ids for: $text", expected, got)
         }
     }
+
+    @Test fun bosEosWrapWhenConfigured() {
+        val vocab = mapOf("a" to 0, "b" to 1)
+        val tok = BpeTokenizer(vocab, emptyList(), emptyList(), bosId = 128000, eosId = 128001)
+        assertArrayEquals(intArrayOf(128000, 0, 1, 128001), tok.encode("ab"))
+        val bare = BpeTokenizer(vocab, emptyList(), emptyList())
+        assertArrayEquals(intArrayOf(0, 1), bare.encode("ab"))
+    }
+
+    /**
+     * Full-vocab parity vs the real M5 tokenizer.json when available
+     * (-Pm5TokenizerJson=<path> or M5_TOKENIZER_JSON). Expected ids are
+     * produced by the reference `tokenizers` library (tools/check_tokenizer.py
+     * --m5, tools/m5-tokenizer-vectors.json) - regenerate both together.
+     * BOS/EOS (128000/128001) come from the tokenizer's post-processor.
+     */
+    @Test fun bpeMatchesRealM5TokenizerWhenAvailable() {
+        val path = System.getProperty("m5TokenizerJson") ?: System.getenv("M5_TOKENIZER_JSON")
+        assumeTrue("no M5 tokenizer.json configured", !path.isNullOrEmpty())
+        val file = File(path!!)
+        assumeTrue("M5 tokenizer.json not found at $path", file.isFile)
+        val tok = BpeTokenizer.fromTokenizerJson(file.readText(), bosId = 128000, eosId = 128001)
+        val conditioned =
+            "<|caption_begin|><|caption_end|><|accent_begin|><|accent_end|>" +
+                "<|speaker_start|>None<|speaker_end|><|lang_begin|>Chinese<|lang_end|>" +
+                "猪携带该疾病，然后通过蚊子传染给人类。傍晚的风从山口吹过来，远处的云慢慢染成了金色。"
+        val vectors = listOf(
+            "Hello world." to intArrayOf(128000, 9906, 1917, 13, 128001),
+            conditioned to intArrayOf(
+                128000, 129984, 129985, 129988, 129989, 129990, 4155, 129991, 129986, 46023, 129987,
+                124709, 120988, 103652, 76982, 116436, 103429, 115252, 68438, 121881, 232, 45829,
+                42783, 108208, 90112, 124785, 1811, 101427, 235, 107130, 9554, 103125, 46281,
+                58911, 40526, 114408, 119966, 3922, 106297, 45390, 9554, 103458, 110020, 110020,
+                108208, 123569, 35330, 39135, 1811, 128001,
+            ),
+            "傍晚的风从山口吹过来，远处的云慢慢染成了金色。" to
+                intArrayOf(128000, 101427, 235, 107130, 9554, 103125, 46281, 58911, 40526, 114408, 119966, 3922, 106297, 45390, 9554, 103458, 110020, 110020, 108208, 123569, 35330, 39135, 1811, 128001),
+            "The evening wind is blowing softly over the hills." to
+                intArrayOf(128000, 791, 11714, 10160, 374, 41442, 57150, 927, 279, 35231, 13, 128001),
+            "In 2026 the price is 3.50 dollars." to
+                intArrayOf(128000, 644, 220, 2366, 21, 279, 3430, 374, 220, 18, 13, 1135, 11441, 13, 128001),
+            "  leading  spaces  and\ttabs\nnewlines  " to
+                intArrayOf(128000, 220, 6522, 220, 12908, 220, 323, 3324, 3518, 198, 943, 8128, 256, 128001),
+            "1234567890" to intArrayOf(128000, 4513, 10961, 16474, 15, 128001),
+        )
+        for ((text, expected) in vectors) {
+            val got = tok.encode(text)
+            assertArrayEquals("ids for: $text", expected, got)
+        }
+    }
 }

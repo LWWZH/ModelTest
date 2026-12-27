@@ -56,4 +56,10 @@ tasks.withType<Test> {
     if (tokPath != null) {
         systemProperty("qwenTokenizerJson", tokPath)
     }
+    // Same opt-in full-vocab parity gate for the M5 tokenizer.
+    val m5TokPath = providers.gradleProperty("m5TokenizerJson").orNull
+        ?: System.getenv("M5_TOKENIZER_JSON")
+    if (m5TokPath != null) {
+        systemProperty("m5TokenizerJson", m5TokPath)
+    }
 }

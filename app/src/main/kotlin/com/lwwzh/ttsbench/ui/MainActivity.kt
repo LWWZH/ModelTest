@@ -38,6 +38,7 @@ import com.lwwzh.ttsbench.bench.SuitePlanner
 import com.lwwzh.ttsbench.bench.SuiteRequest
 import com.lwwzh.ttsbench.bench.SuiteRunner
 import com.lwwzh.ttsbench.probe.ProbeClient
+import com.lwwzh.ttsbench.tts.M5Adapter
 import com.lwwzh.ttsbench.tts.Qwen3Adapter
 import java.io.File
 import java.text.SimpleDateFormat
@@ -263,7 +264,10 @@ class MainActivity : ComponentActivity() {
     private fun updateSpinnersFromPack(pack: PackInfo?) {
         if (pack == null || !::speakerSpinner.isInitialized) return
         try {
-            val caps = Qwen3Adapter.capabilitiesFor(pack.dir)
+            val caps = when (pack.type) {
+                M5Adapter.TYPE -> M5Adapter.capabilitiesFor(pack.dir)
+                else -> Qwen3Adapter.capabilitiesFor(pack.dir)
+            }
             fun reselect(sp: Spinner, items: List<String>) {
                 if (items.isEmpty()) return
                 val cur = sp.selectedItem as? String
@@ -297,13 +301,13 @@ class MainActivity : ComponentActivity() {
             } else {
                 val plan = SuitePlanner.plan(packs, kind, corpus)
                 val measured = SuitePlanner.measuredCount(plan)
-                val suffix = if (kind == SuiteKind.FULL) {
-                    " × ${packs.size} 包 × 4 线程档"
+                if (kind == SuiteKind.FULL) {
+                    "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本×${SuitePlanner.FULL_REPEATS}，每文本含1次warmup" +
+                        " × ${packs.size} 包 × 4 线程档，MicMask 标准口径）"
                 } else {
                     val prec = packs.firstOrNull { it.name == plan.firstOrNull()?.packName }?.precisionDir ?: "?"
-                    "，$prec 包，4 线程"
+                    "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本，短文本×${SuitePlanner.REPEATS_SHORT}/长文本×${SuitePlanner.REPEATS_LONG}，含1次warmup/变体，$prec 包，4 线程）"
                 }
-                "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本，短文本×${SuitePlanner.REPEATS_SHORT}/长文本×${SuitePlanner.REPEATS_LONG}，含1次warmup/变体$suffix）"
             }
         } catch (e: Exception) {
             "计划不可用：${e.message}"
@@ -369,14 +373,29 @@ class MainActivity : ComponentActivity() {
                 "ORT session: ALL_OPT + intra=调参扫描, inter 不设（镜像 MicMask 生产 TTS）",
                 "生成参数为上游默认（seed=0），逐 run 记录于 report.json",
                 "内存: PSS 前后差 + VmHWM/VmRSS（probe 进程）+ 100ms 堆采样峰值",
-            ),
+            ) + if (kind == SuiteKind.FULL) {
+                listOf(
+                    "FULL 协议对齐 MicMask TtsBench (feat/tts): 每语料 1 次 warmup（记录于 report.json runs[].warmup，汇总中位数不计）+ 3 次测量取中位数；variants[] 为按 (pack,threads) 的后端式汇总（冷加载 loadMs / 逐语料中位数 / 峰值 VmHWM / msPerFrame）；逐项记录 thermal headroom 与电池温度",
+                    "与 MicMask 的已知偏差（有意保留）: seed 用上游默认 0 而非 MicMask 锁定的 1895；插电运行（MicMask 指南为拔电 ≥50%）；FULL 保留 packs×{1,2,4,8} 全扫描（MicMask 为单线程档重跑）；失败保留逐项状态 + OK 中位数（MicMask 为整语料失败即无中位数）",
+                )
+            } else {
+                emptyList()
+            } + if (packs.any { it.type == M5Adapter.TYPE }) {
+                listOf(
+                    "M5 pack: FP32 only (FULL appendix, never headline); sampling topk/temperature " +
+                        "baked into depth_frame.onnx - adapter honors seed + 500-frame cap, other " +
+                        "params recorded but ignored; voice is a pack-bundled reference clone"
+                )
+            } else {
+                emptyList()
+            },
             onProgress = { label, frames -> runOnUiThread { appendLog("  … $label: $frames frames") } },
             onItem = { rec -> runOnUiThread { showRecord(rec) } },
             onDone = { runs, zip ->
                 runOnUiThread {
                     lastZip = zip
                     endRun()
-                    appendLog("suite done: ${runs.size} measured runs, zip=${zip?.absolutePath}")
+                    appendLog("suite done: ${runs.count { !it.warmup }} measured runs (+${runs.count { it.warmup }} warmup recorded), zip=${zip?.absolutePath}")
                     if (zip != null) {
                         val wav = File(outDir, "runs").listFiles()?.firstOrNull { it.name.endsWith(".wav") }
                         if (wav != null) lastWav = wav

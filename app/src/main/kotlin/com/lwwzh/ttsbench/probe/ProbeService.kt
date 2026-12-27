@@ -20,6 +20,7 @@ import com.lwwzh.ttsbench.bench.AudioCheck
 import com.lwwzh.ttsbench.bench.ProcStatus
 import com.lwwzh.ttsbench.bench.WavIo
 import com.lwwzh.ttsbench.tts.GenerationParams
+import com.lwwzh.ttsbench.tts.M5Adapter
 import com.lwwzh.ttsbench.tts.Qwen3Adapter
 import com.lwwzh.ttsbench.tts.SynthRequest
 import com.lwwzh.ttsbench.tts.TtsBackend
@@ -123,6 +124,7 @@ class ProbeService : Service() {
             backend = null
             val adapter: TtsBackend = when (type) {
                 Qwen3Adapter.TYPE -> Qwen3Adapter()
+                M5Adapter.TYPE -> M5Adapter()
                 else -> throw IllegalArgumentException("unsupported pack type: $type")
             }
             val result = try {
