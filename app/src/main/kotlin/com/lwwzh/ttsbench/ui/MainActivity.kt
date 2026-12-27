@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var logTv: TextView
     private lateinit var resultsTv: TextView
     private lateinit var suiteSpinner: Spinner
+    private lateinit var suiteThreadsSpinner: Spinner
     private lateinit var packSpinner: Spinner
     private lateinit var speakerSpinner: Spinner
     private lateinit var langSpinner: Spinner
@@ -151,9 +152,16 @@ class MainActivity : ComponentActivity() {
 
         root.addView(tv("Suite", 13f, true))
         suiteSpinner = spinner(listOf("QUICK", "FULL"))
-        suiteSpinner.onItemSelectedListener = simpleSelected { updatePlanInfo() }
+        suiteThreadsSpinner = spinner(
+            listOf("全部 {1,2,4,8}") + SuitePlanner.THREAD_CHOICES.map { it.toString() }
+        ).apply { isEnabled = false }
+        suiteSpinner.onItemSelectedListener = simpleSelected {
+            suiteThreadsSpinner.isEnabled = selectedSuiteKind() == SuiteKind.FULL
+            updatePlanInfo()
+        }
+        suiteThreadsSpinner.onItemSelectedListener = simpleSelected { updatePlanInfo() }
         packSpinner = spinner(emptyList())
-        root.addView(suiteSpinner)
+        root.addView(row(suiteSpinner, suiteThreadsSpinner))
         planInfoTv = tv()
         root.addView(planInfoTv)
         runSuiteBtn = btn("运行 Suite") { startSuite() }
@@ -176,7 +184,7 @@ class MainActivity : ComponentActivity() {
         root.addView(row(tv("pack（单次/删除用）", 12f), packSpinner))
         speakerSpinner = spinner(Qwen3Adapter.DEFAULT_SPEAKERS)
         langSpinner = spinner(Qwen3Adapter.DEFAULT_LANGUAGES)
-        threadsSpinner = spinner(listOf("1", "2", "4", "8")).apply { setSelection(2) }
+        threadsSpinner = spinner(SuitePlanner.THREAD_CHOICES.map { it.toString() }).apply { setSelection(2) }
         root.addView(row(speakerSpinner, langSpinner, threadsSpinner))
         runSingleBtn = btn("单次生成并播放") { startSingle() }
         root.addView(runSingleBtn)
@@ -292,6 +300,13 @@ class MainActivity : ComponentActivity() {
     private fun selectedSuiteKind(): SuiteKind =
         if ((suiteSpinner.selectedItem as? String) == "FULL") SuiteKind.FULL else SuiteKind.QUICK
 
+    /** FULL thread tiers from the suite spinner: 全部 = the full sweep, otherwise the single chosen tier. */
+    private fun selectedFullThreads(): List<Int> {
+        if (!::suiteThreadsSpinner.isInitialized) return SuitePlanner.FULL_THREADS
+        val item = suiteThreadsSpinner.selectedItem as? String ?: return SuitePlanner.FULL_THREADS
+        return item.toIntOrNull()?.let { listOf(it) } ?: SuitePlanner.FULL_THREADS
+    }
+
     private fun updatePlanInfo() {
         if (!::planInfoTv.isInitialized) return
         val kind = selectedSuiteKind()
@@ -299,11 +314,13 @@ class MainActivity : ComponentActivity() {
             if (packs.isEmpty() || corpus.isEmpty()) {
                 "（等待 packs/语料）"
             } else {
-                val plan = SuitePlanner.plan(packs, kind, corpus)
+                val plan = SuitePlanner.plan(packs, kind, corpus, selectedFullThreads())
                 val measured = SuitePlanner.measuredCount(plan)
                 if (kind == SuiteKind.FULL) {
+                    val tiers = plan.map { it.threads }.distinct().sorted()
+                    val threadLabel = if (tiers.size == 1) "threads=${tiers.first()}" else "${tiers.size} 线程档（全部）"
                     "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本×${SuitePlanner.FULL_REPEATS}，每文本含1次warmup" +
-                        " × ${packs.size} 包 × 4 线程档，MicMask 标准口径）"
+                        " × ${packs.size} 包 × $threadLabel，MicMask 标准口径）"
                 } else {
                     val prec = packs.firstOrNull { it.name == plan.firstOrNull()?.packName }?.precisionDir ?: "?"
                     "计划：${plan.size} 次执行（其中测量 $measured = ${corpus.size} 文本，短文本×${SuitePlanner.REPEATS_SHORT}/长文本×${SuitePlanner.REPEATS_LONG}，含1次warmup/变体，$prec 包，4 线程）"
@@ -331,7 +348,7 @@ class MainActivity : ComponentActivity() {
         }
         val kind = selectedSuiteKind()
         val plan = try {
-            SuitePlanner.plan(packs, kind, corpus)
+            SuitePlanner.plan(packs, kind, corpus, selectedFullThreads())
         } catch (e: Exception) {
             appendLog("plan failed: $e")
             return
@@ -375,6 +392,7 @@ class MainActivity : ComponentActivity() {
                 "内存: PSS 前后差 + VmHWM/VmRSS（probe 进程）+ 100ms 堆采样峰值",
             ) + if (kind == SuiteKind.FULL) {
                 listOf(
+                    "FULL 线程档（app 内选择）: threads=${plan.map { it.threads }.distinct().sorted().joinToString(",")}（全部={1,2,4,8}）",
                     "FULL 协议对齐 MicMask TtsBench (feat/tts): 每语料 1 次 warmup（记录于 report.json runs[].warmup，汇总中位数不计）+ 3 次测量取中位数；variants[] 为按 (pack,threads) 的后端式汇总（冷加载 loadMs / 逐语料中位数 / 峰值 VmHWM / msPerFrame）；逐项记录 thermal headroom 与电池温度",
                     "与 MicMask 的已知偏差（有意保留）: seed 用上游默认 0 而非 MicMask 锁定的 1895；插电运行（MicMask 指南为拔电 ≥50%）；FULL 保留 packs×{1,2,4,8} 全扫描（MicMask 为单线程档重跑）；失败保留逐项状态 + OK 中位数（MicMask 为整语料失败即无中位数）",
                 )

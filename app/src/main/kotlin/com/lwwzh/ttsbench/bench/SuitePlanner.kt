@@ -35,15 +35,30 @@ object SuitePlanner {
     val FULL_THREADS = listOf(1, 2, 4, 8)
     const val QUICK_THREADS = 4
 
+    /** Thread tiers offered in the UI spinners (SINGLE + FULL single-tier choices). */
+    val THREAD_CHOICES = listOf(1, 2, 4, 6, 8)
+
     /**
      * QUICK: the int4 pack, threads=4 (headline is INT4-by-definition; never
      * silently substitute another precision). Fails if no INT4 pack installed.
      * Order kind-specific: pack -> threads, then QUICK emits ONE warmup (first
      * corpus item only) per load, FULL emits one warmup per corpus item.
-     * FULL: every pack x threads {1,2,4,8} x corpus, each preceded by a warmup.
+     * FULL: every pack x [fullThreads] x corpus, each preceded by a warmup.
+     * [fullThreads] defaults to the full sweep {1,2,4,8}; the app may pass a
+     * single tier (MicMask-style one-tier runs). QUICK ignores [fullThreads].
      */
-    fun plan(packs: List<PackInfo>, kind: SuiteKind, corpus: List<CorpusItem>): List<PlanItem> {
+    fun plan(
+        packs: List<PackInfo>,
+        kind: SuiteKind,
+        corpus: List<CorpusItem>,
+        fullThreads: List<Int> = FULL_THREADS,
+    ): List<PlanItem> {
         require(packs.isNotEmpty()) { "no model packs installed" }
+        if (kind == SuiteKind.FULL) {
+            require(fullThreads.isNotEmpty() && fullThreads.all { it >= 1 }) {
+                "FULL threads must be a non-empty list of tiers >= 1, got $fullThreads"
+            }
+        }
         val selected: List<PackInfo>
         val threadsByPack: (PackInfo) -> List<Int>
         when (kind) {
@@ -59,7 +74,7 @@ object SuitePlanner {
             }
             SuiteKind.FULL -> {
                 selected = packs
-                threadsByPack = { FULL_THREADS }
+                threadsByPack = { fullThreads }
             }
             SuiteKind.SINGLE -> throw IllegalArgumentException("SINGLE is built directly, not planned")
         }

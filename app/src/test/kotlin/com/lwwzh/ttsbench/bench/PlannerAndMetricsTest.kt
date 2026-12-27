@@ -65,6 +65,31 @@ class PlannerAndMetricsTest {
         assertEquals(3, SuitePlanner.repeatsFor(corpus[0], SuiteKind.FULL))
     }
 
+    @Test fun fullSingleThreadTierFromAppSelection() {
+        val packs = listOf(pack("p-int4", "cpu_int4"), pack("p-fp16", "cpu_fp16"))
+        val plan = SuitePlanner.plan(packs, SuiteKind.FULL, corpus, fullThreads = listOf(4))
+        // 2 packs x 1 tier x per corpus (1 warmup + 3 measured)
+        assertEquals(2 * 8, plan.size)
+        assertEquals(2 * 6, SuitePlanner.measuredCount(plan))
+        assertTrue(plan.all { it.threads == 4 })
+        // Tier 6 (app-only choice, not in the default sweep) is accepted.
+        val th6 = SuitePlanner.plan(listOf(pack("p-int4", "cpu_int4")), SuiteKind.FULL, corpus, fullThreads = listOf(6))
+        assertTrue(th6.all { it.threads == 6 })
+    }
+
+    @Test fun fullEmptyThreadSelectionRejectedQuickIgnoresIt() {
+        try {
+            SuitePlanner.plan(listOf(pack("p-int4", "cpu_int4")), SuiteKind.FULL, corpus, fullThreads = emptyList())
+            fail("FULL must reject an empty thread selection")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("threads"))
+        }
+        // QUICK ignores fullThreads entirely: still the frozen th4 headline plan.
+        val quick = SuitePlanner.plan(listOf(pack("p-int4", "cpu_int4")), SuiteKind.QUICK, corpus, fullThreads = listOf(1))
+        assertEquals(6, quick.size)
+        assertTrue(quick.all { it.threads == 4 })
+    }
+
     @Test fun quickRejectsM5Fp32PackFullIncludesIt() {
         val m5 = PackInfo(
             name = "m5-tts-50m-fp32",
